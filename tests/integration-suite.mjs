@@ -699,6 +699,26 @@ test('/pi keeps the guidance on its own message when a steering message starts w
   samePrompt(f.requests, '/pi with steering');
 }));
 
+test('/pi stays anchored under a prepending user-message transform with a steering message', () => using({ after: [pi => {
+  // pi-affix in prepend mode, loaded after slim as in the real settings order.
+  pi.on('message_end', event => {
+    if (event.message.role !== 'user') return;
+    const text = userText(event.message);
+    if (text.startsWith('AFFIX_PREFIX')) return;
+    return { message: { ...event.message, content: `AFFIX_PREFIX\n\n${text}` } };
+  });
+  pi.registerTool({ name: 'switch_tools', label: 'Steer', description: 'Steers', parameters: { type: 'object', properties: {} },
+    async execute() { pi.sendUserMessage('steering follow-up', { deliverAs: 'steer' }); return { content: [{ type: 'text', text: 'done' }], details: {} }; } });
+}], replies: n => n === 1 ? { content: [{ type: 'toolCall', id: 'steer-1', name: 'switch_tools', arguments: {} }], stopReason: 'toolUse' } : undefined }, async f => {
+  await f.command('/pi explain tools');
+  assert.equal(f.requests.length, 2);
+  assert.ok(userText(f.requests[0][1]).includes('AFFIX_PREFIX'), 'prepend transform was not applied');
+  assert.ok(JSON.stringify(f.requests[1]).includes('steering follow-up'), 'the steering message was not delivered');
+  assert.deepEqual(piDocs(f.requests[1]), piDocs(f.requests[0]), 'the guidance moved off the /pi message');
+  assert.equal(piDocs(f.requests[1]).index, 1);
+  samePrompt(f.requests, '/pi with prepend transform and steering');
+}));
+
 test('/pi still gets the guidance when an earlier extension forced a prompt with bare guidance', () => using({ before: [pi => {
   pi.on('before_agent_start', () => ({ systemPrompt: `FORCED_KEEP\n\n${bareDocs}` }));
 }] }, async f => {

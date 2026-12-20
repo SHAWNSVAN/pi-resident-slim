@@ -81,6 +81,18 @@ export default function piSlim(pi: ExtensionAPI) {
 		if (options?.forceSystemPrompt !== undefined) options.forceSystemPrompt = stripPiDocs(options.forceSystemPrompt);
 	});
 
+	// Anchor the /pi starting user message before message_end transforms (for example
+	// pi-affix prepend) can change the text that content matching would look for.
+	pi.on("message_start", (event, ctx) => {
+		if (!docsTail || docsTail.run.timestamp !== undefined) return;
+		if (event.message.role !== "user") return;
+		const timestamp = event.message.timestamp;
+		docsTail.run.timestamp = timestamp;
+		docsTail.run.rank = ctx.sessionManager.getEntries().filter(entry =>
+			entry.type === "message" && entry.message.role === "user" && entry.message.timestamp === timestamp
+		).length;
+	});
+
 	// The transcript keeps exactly what Pi computed (its next section diff must converge); docs
 	// and the omission marker are removed only from what this request sends.
 	pi.on("context_with_system", event => {

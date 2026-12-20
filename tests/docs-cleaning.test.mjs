@@ -30,6 +30,8 @@ const {
   cleanRequestMessages,
   cleanSystemMessage,
   isBuiltinDocs,
+  prependDocsToRunPrompt,
+  renderDocsBlock,
   stripPiDocs,
 } = await loadEntry();
 
@@ -114,4 +116,18 @@ test('cleanRequestMessages keeps cached sections isolated across calls', () => {
   const second = cleanRequestMessages(messages);
   assert.deepEqual(second, first);
   assert.equal(messages[0], first[0]);
+});
+
+test('prependDocsToRunPrompt uses timestamp rank when a steering message shares the timestamp', () => {
+  const block = renderDocsBlock('DOCS');
+  const user = (text, timestamp) => ({ role: 'user', content: `AFFIX_PREFIX\n\n${text}`, timestamp });
+  const reply = { role: 'assistant', content: 'ok', timestamp: 3 };
+  const run = { prompt: 'explain tools', timestamp: 2, rank: 0 };
+  const messages = [user('explain tools', 2), reply, user('explain tools in more depth', 2)];
+  const once = prependDocsToRunPrompt(messages, run, block);
+  assert.ok(once[0].content.startsWith(block), 'the /pi message must carry the guidance');
+  assert.ok(!once[2].content.startsWith(block), 'the steering message must not take the guidance');
+  const twice = prependDocsToRunPrompt(messages, run, block);
+  assert.ok(twice[0].content.startsWith(block));
+  assert.ok(!twice[2].content.startsWith(block));
 });
