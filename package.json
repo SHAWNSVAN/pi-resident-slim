@@ -1,6 +1,6 @@
 {
   "name": "@shawn-svan/pi-resident-slim",
-  "version": "0.4.3",
+  "version": "0.1.0",
   "description": "Keep Pi's built-in documentation guidance out of the system prompt unless you ask for it with /pi. Fork of pi-slim, updated for Pi 0.87.1+ (tested through 1.5).",
   "keywords": [
     "pi-package",
