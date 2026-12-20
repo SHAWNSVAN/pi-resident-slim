@@ -20,7 +20,7 @@
 从 npm 安装：
 
 ```bash
-pi install npm:@shawsvan/pi-resident-slim
+pi install npm:@shawn-svan/pi-resident-slim
 ```
 
 或从 GitHub 安装：

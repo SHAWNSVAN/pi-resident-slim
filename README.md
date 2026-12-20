@@ -20,7 +20,7 @@ Keeps Pi's resident surface small: built-in documentation guidance and low-frequ
 Install from npm:
 
 ```bash
-pi install npm:@shawsvan/pi-resident-slim
+pi install npm:@shawn-svan/pi-resident-slim
 ```
 
 Or install from GitHub:

@@ -1,5 +1,5 @@
 {
-  "name": "pi-docs-slim",
+  "name": "@shawn-svan/pi-resident-slim",
   "version": "0.4.2",
   "description": "Keep Pi's built-in documentation guidance out of the system prompt unless you ask for it with /pi. Fork of pi-slim, updated for Pi 0.87.1+ (tested through 1.5).",
   "keywords": [
@@ -16,13 +16,13 @@
   ],
   "license": "MIT",
   "type": "module",
-  "homepage": "https://github.com/SHAWNSVAN/pi-docs-slim#readme",
+  "homepage": "https://github.com/SHAWNSVAN/pi-resident-slim#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SHAWNSVAN/pi-docs-slim.git"
+    "url": "git+https://github.com/SHAWNSVAN/pi-resident-slim.git"
   },
   "bugs": {
-    "url": "https://github.com/SHAWNSVAN/pi-docs-slim/issues"
+    "url": "https://github.com/SHAWNSVAN/pi-resident-slim/issues"
   },
   "files": [
     "extensions",
@@ -45,5 +45,7 @@
   "engines": {
     "node": ">=20.6.0"
   },
-  "private": true
+  "publishConfig": {
+    "access": "public"
+  }
 }
