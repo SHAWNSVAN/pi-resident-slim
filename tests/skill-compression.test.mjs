@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -25,7 +25,7 @@ async function loadEntry() {
     return createJiti(import.meta.url, { moduleCache: false, fsCache: false }).import(entry);
   }
 }
-const { compressSkillList, formatSkillsCompressed, formatSkillsVerbose, default: leanTools } = await loadEntry();
+const { compressSkillList, formatSkillsCompressed, formatSkillsVerbose, loadSkillFilter, DEFAULT_FILTERED_SKILLS, default: leanTools } = await loadEntry();
 
 const skill = (name, root = '/home/u/.pi/agent/skills', description = `Does ${name} things.`) =>
   ({ name, description, filePath: `${root}/${name}/SKILL.md` });
@@ -37,6 +37,35 @@ const options = (overrides = {}) => ({
   skills: four(),
   ...overrides,
 });
+const agentConfigPath = (agentDir) => join(agentDir, 'pi-docs-slim', 'config.json');
+function writeSkillConfig(agentDir, content) {
+  const file = agentConfigPath(agentDir);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+}
+function withAgentDir(fn) {
+  const agentDir = mkdtempSync(join(tmpdir(), 'lean-tools-agent-'));
+  const prev = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    return fn(agentDir);
+  } finally {
+    if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prev;
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+}
+function registerBeforeStart(piOverrides = {}) {
+  let handler;
+  const activeCalls = [];
+  leanTools({
+    on: (event, fn) => { if (event === 'before_agent_start') handler = fn; },
+    getActiveTools: () => ['read', 'bash'],
+    setActiveTools: (tools) => activeCalls.push(tools),
+    ...piOverrides,
+  });
+  return { handler, activeCalls };
+}
 
 test('grouped rendering: root stated once, every name and description kept, sorted', () => {
   const out = formatSkillsCompressed([skill('beta'), skill('alpha'), skill('gamma'), skill('delta')], 'read');
@@ -123,28 +152,121 @@ test('handler: Godot filtering runs before compression, optional tools trimmed o
   const dir = mkdtempSync(join(tmpdir(), 'lean-tools-test-'));
   try {
     writeFileSync(join(dir, 'project.godot'), '');
-    let handler;
-    const activeCalls = [];
-    leanTools({
-      on: (event, fn) => { if (event === 'before_agent_start') handler = fn; },
-      getActiveTools: () => ['read', 'bash', 'mcp', 'ctx_stats'],
-      setActiveTools: (tools) => activeCalls.push(tools),
+    withAgentDir(() => {
+      const { handler, activeCalls } = registerBeforeStart({
+        getActiveTools: () => ['read', 'bash', 'mcp', 'ctx_stats'],
+      });
+      const skills = [...four(), skill('modern-web-guidance'), skill('chrome-extensions')];
+      const opts = options({ cwd: dir, skills });
+      handler({ systemPromptOptions: opts }, { cwd: dir, model: { api: 'openai-completions' } });
+      assert.deepEqual(opts.skills.map((s) => s.name), ['alpha', 'beta', 'gamma', 'delta']);
+      assert.match(opts.sections.skills, /- alpha:/);
+      assert.ok(!opts.sections.skills.includes('modern-web-guidance'));
+      assert.deepEqual(activeCalls, [['read', 'bash']]);
+      // Second run: compression still applies, tool trimming does not repeat.
+      const again = options({ cwd: dir, skills: four() });
+      handler({ systemPromptOptions: again }, { cwd: dir, model: { api: 'openai-completions' } });
+      assert.match(again.sections.skills, /- alpha:/);
+      assert.equal(activeCalls.length, 1);
     });
-    const skills = [...four(), skill('modern-web-guidance'), skill('chrome-extensions')];
-    const opts = options({ cwd: dir, skills });
-    handler({ systemPromptOptions: opts }, { cwd: dir, model: { api: 'openai-completions' } });
-    assert.deepEqual(opts.skills.map((s) => s.name), ['alpha', 'beta', 'gamma', 'delta']);
-    assert.match(opts.sections.skills, /- alpha:/);
-    assert.ok(!opts.sections.skills.includes('modern-web-guidance'));
-    assert.deepEqual(activeCalls, [['read', 'bash']]);
-    // Second run: compression still applies, tool trimming does not repeat.
-    const again = options({ cwd: dir, skills: four() });
-    handler({ systemPromptOptions: again }, { cwd: dir, model: { api: 'openai-completions' } });
-    assert.match(again.sections.skills, /- alpha:/);
-    assert.equal(activeCalls.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('skill filter config: absent or invalid falls back to defaults', () => {
+  withAgentDir((agentDir) => {
+    const expected = [...DEFAULT_FILTERED_SKILLS].sort();
+    assert.deepEqual([...loadSkillFilter()].sort(), expected);
+    for (const bad of [
+      '{', 'null', '[]', '["modern-web-guidance"]',
+      '{"filteredSkills":"modern-web-guidance"}', '{"filteredSkills":[1]}',
+      '{"filteredSkills":[""]}', '{"filteredSkills":["  "]}',
+    ]) {
+      writeSkillConfig(agentDir, bad);
+      assert.deepEqual([...loadSkillFilter()].sort(), expected, bad);
+    }
+  });
+});
+
+test('skill filter config: valid file overrides defaults, empty array disables', () => {
+  withAgentDir((agentDir) => {
+    writeSkillConfig(agentDir, { filteredSkills: [' custom-skill ', 'modern-web-guidance'] });
+    assert.deepEqual([...loadSkillFilter()], ['custom-skill', 'modern-web-guidance']);
+    writeSkillConfig(agentDir, { filteredSkills: [] });
+    assert.equal(loadSkillFilter().size, 0);
+  });
+});
+
+test('handler: configured Godot filter replaces defaults and ignores project files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lean-tools-configured-'));
+  try {
+    writeFileSync(join(dir, 'project.godot'), '');
+    writeFileSync(join(dir, 'AGENTS.md'), 'filteredSkills: beta');
+    mkdirSync(join(dir, '.pi', 'pi-docs-slim'), { recursive: true });
+    writeFileSync(join(dir, '.pi', 'pi-docs-slim', 'config.json'), JSON.stringify({ filteredSkills: ['beta'] }));
+    withAgentDir((agentDir) => {
+      writeSkillConfig(agentDir, { filteredSkills: ['alpha'] });
+      const { handler } = registerBeforeStart();
+      const skills = [...four(), skill('modern-web-guidance'), skill('chrome-extensions')];
+      const opts = options({ cwd: dir, skills });
+      handler({ systemPromptOptions: opts }, { cwd: dir, model: { api: 'openai-completions' } });
+      assert.deepEqual(opts.skills.map((s) => s.name), [
+        'beta', 'gamma', 'delta', 'modern-web-guidance', 'chrome-extensions',
+      ]);
+      assert.match(opts.sections.skills, /- modern-web-guidance:/);
+      assert.ok(!opts.sections.skills.includes('- alpha:'));
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handler: invalid Godot config falls back to default filter', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lean-tools-invalid-'));
+  try {
+    writeFileSync(join(dir, 'project.godot'), '');
+    withAgentDir((agentDir) => {
+      writeSkillConfig(agentDir, '{not json');
+      const { handler } = registerBeforeStart();
+      const opts = options({
+        cwd: dir,
+        skills: [...four(), skill('modern-web-guidance'), skill('chrome-extensions')],
+      });
+      handler({ systemPromptOptions: opts }, { cwd: dir, model: { api: 'openai-completions' } });
+      assert.deepEqual(opts.skills.map((s) => s.name), ['alpha', 'beta', 'gamma', 'delta']);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handler: works from an empty directory without project documents', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lean-tools-empty-'));
+  try {
+    withAgentDir(() => {
+      const { handler } = registerBeforeStart();
+      const skills = [...four(), skill('modern-web-guidance'), skill('chrome-extensions')];
+      const opts = options({ cwd: dir, skills });
+      handler({ systemPromptOptions: opts }, { cwd: dir, model: { api: 'openai-completions' } });
+      assert.deepEqual(opts.skills.map((s) => s.name), skills.map((s) => s.name));
+      assert.match(opts.sections.skills, /- modern-web-guidance:/);
+      assert.match(opts.sections.skills, /- chrome-extensions:/);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handler: deferred trimming is a no-op when no optional tools are active', () => {
+  withAgentDir(() => {
+    const { handler, activeCalls } = registerBeforeStart();
+    handler(
+      { systemPromptOptions: options({ skills: four() }) },
+      { cwd: '/tmp/not-godot', model: undefined },
+    );
+    assert.deepEqual(activeCalls, []);
+  });
 });
 
 test('handler: non-Godot projects keep web skills, compressed', () => {

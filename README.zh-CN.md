@@ -22,8 +22,12 @@ pi install git:github.com/SHAWNSVAN/pi-docs-slim
   在会话开始时移出 active 工具列表，schema 不再是每请求成本。
   模型需要时经 `load_tools` 延迟加载调回（additive，加载后本会话常驻）。
   显式 `--tools` 参数优先。
-- Godot 项目（按 `project.godot` 检测，无硬编码路径）里滤掉 web 专属
-  skill（`modern-web-guidance`、`chrome-extensions`）。
+- Godot 项目（按 `project.godot` 检测，无硬编码路径）里滤掉
+  `<agent-dir>/pi-docs-slim/config.json` 中列出的 skill。agent 目录默认
+  `~/.pi/agent`，支持 `PI_CODING_AGENT_DIR`。配置格式：
+  `{"filteredSkills": ["modern-web-guidance", "chrome-extensions"]}`。
+  文件缺失或无效时沿用默认两个 skill；`{"filteredSkills": []}` 关闭过滤。
+  过滤不读取任何项目文件。
 - skill 列表改为紧凑渲染（格式借鉴
   [pi-cache-optimizer](https://github.com/jiangge/pi-cache-optimizer)，MIT）：
   名字和完整描述保留，去掉 XML 包裹和重复路径。`<root>/<name>/SKILL.md`

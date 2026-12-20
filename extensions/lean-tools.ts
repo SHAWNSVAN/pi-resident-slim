@@ -1,5 +1,5 @@
 import type { BuildSystemPromptOptions, ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -21,7 +21,33 @@ const optionalTools = new Set([
   "ctx_purge", "ctx_insight",
 ]);
 
-const godotIrrelevantSkills = new Set(["modern-web-guidance", "chrome-extensions"]);
+export const DEFAULT_FILTERED_SKILLS = ["modern-web-guidance", "chrome-extensions"] as const;
+const SKILL_FILTER_CONFIG_DIR = "pi-docs-slim";
+const SKILL_FILTER_CONFIG_FILE = "config.json";
+
+export function loadSkillFilter(): Set<string> {
+  const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const file = join(agentDir, SKILL_FILTER_CONFIG_DIR, SKILL_FILTER_CONFIG_FILE);
+  const fallback = new Set<string>(DEFAULT_FILTERED_SKILLS);
+  let raw: string;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch {
+    return fallback;
+  }
+  try {
+    const parsed = JSON.parse(raw) as { filteredSkills?: unknown } | null;
+    const names = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed.filteredSkills
+      : undefined;
+    if (!Array.isArray(names) || !names.every((name) => typeof name === "string" && name.trim() !== "")) {
+      return fallback;
+    }
+    return new Set(names.map((name) => name.trim()));
+  } catch {
+    return fallback;
+  }
+}
 
 function isGodotProject(directory: string): boolean {
   for (let root = directory; root !== dirname(root); root = dirname(root)) {
@@ -492,6 +518,7 @@ export default function leanTools(pi: ExtensionAPI) {
     (arg) => arg === "--tools" || arg.startsWith("--tools="),
   );
   let initialized = false;
+  let filteredSkills: Set<string> | undefined;
   // Deferred-tool loader: one small resident schema instead of the whole
   // optional set. Loading is additive and one-way for the session (Pi
   // records added tools on this result; native defer_loading where the
@@ -553,13 +580,22 @@ export default function leanTools(pi: ExtensionAPI) {
     const options = event.systemPromptOptions;
     injectBatchGuidance(options);
     if (isGodotProject(ctx.cwd)) {
+      filteredSkills ??= loadSkillFilter();
       options.skills = options.skills.filter(
-        (skill) => !godotIrrelevantSkills.has(skill.name),
+        (skill) => !filteredSkills.has(skill.name),
       );
     }
     compressSkillList(options, ctx.model?.api);
     if (initialized || explicitTools) return;
-    pi.setActiveTools(pi.getActiveTools().filter((name) => !optionalTools.has(name)));
+    const active = pi.getActiveTools();
+    const all = pi.getAllTools?.();
+    const available = all
+      ? new Set(all.map((tool) => typeof tool === "string" ? tool : tool.name))
+      : null;
+    const trimmed = active.filter(
+      (name) => !(optionalTools.has(name) && (!available || available.has(name))),
+    );
+    if (trimmed.length !== active.length) pi.setActiveTools(trimmed);
     initialized = true;
   });
 }

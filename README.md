@@ -24,8 +24,13 @@ first if installed — both register `/pi`.
   their schemas are not per-request cost. The model loads them back on
   demand via the `load_tools` loader (deferred loading, additive). An explicit `--tools` flag wins.
 - In Godot projects (detected by `project.godot`, no hardcoded paths),
-  web-only skills (`modern-web-guidance`, `chrome-extensions`) are filtered
-  out of the system prompt.
+  skills named in `<agent-dir>/pi-docs-slim/config.json` are filtered out of
+  the system prompt. The agent directory defaults to `~/.pi/agent` and honors
+  `PI_CODING_AGENT_DIR`. Config shape:
+  `{"filteredSkills": ["modern-web-guidance", "chrome-extensions"]}`.
+  When the file is absent or invalid, the default two skills above apply;
+  `{"filteredSkills": []}` disables filtering. Project files are never read
+  for this filter.
 - The skill list is rendered compactly (format adapted from
   [pi-cache-optimizer](https://github.com/jiangge/pi-cache-optimizer), MIT):
   names and full descriptions stay, the XML envelope and repeated paths go.

@@ -51,6 +51,13 @@ test('small results and other tools pass through', () => {
   assert.equal(capWideResult('ctx_search', lines(500)), null);
 });
 
+test('cap trigger stays at 4,096 bytes and capped output stays under 3,800', () => {
+  assert.equal(capWideResult('read', 'x'.repeat(4096)), null);
+  const out = capWideResult('read', 'x'.repeat(4097));
+  assert.ok(out !== null);
+  assert.ok(bytes(out) <= 3800);
+});
+
 test('wide read capped under context-mode cut with line numbers and hint', () => {
   const out = capWideResult('read', lines(300), 101);
   assert.ok(out !== null);
@@ -158,4 +165,22 @@ test('load_tools defers optional tools until the model loads them', async () => 
   const again = await loader.execute('id', { query: 'ctx' });
   assert.match(again.content[0].text, /ctx_resume/);
   assert.ok(active.includes('ctx_batch_execute'));
+});
+
+test('load_tools only loads tools that are actually available', async () => {
+  let loader;
+  let active = ['read', 'bash'];
+  leanTools({
+    on: () => {},
+    registerTool: (tool) => { if (tool.name === 'load_tools') loader = tool; },
+    getActiveTools: () => active,
+    setActiveTools: (tools) => { active = tools; },
+    getAllTools: () => ['read', 'bash', 'ctx_stats'].map((name) => ({ name })),
+  });
+  const absent = await loader.execute('id', { query: 'ctx_resume' });
+  assert.match(absent.content[0].text, /No deferred tool matches/);
+  assert.deepEqual(active, ['read', 'bash']);
+  const res = await loader.execute('id', { query: 'ctx' });
+  assert.match(res.content[0].text, /Loaded: ctx_stats/);
+  assert.deepEqual(active, ['read', 'bash', 'ctx_stats']);
 });
