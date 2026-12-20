@@ -1,49 +1,91 @@
-# pi-docs-slim
+# pi-resident-slim
 
-Pi 常驻面裁剪：docs 指引、可选工具、与项目无关的 skill 都不进每次请求。
+[English](README.md) | 简体中文
 
-上游链：[robzolkos/pi-slim](https://github.com/robzolkos/pi-slim) →
-[kunkun9527/pi-docs-slim](https://github.com/kunkun9527/pi-docs-slim) → 本 fork。
-完整行为说明看上游；本 README 只写 fork 的改动。
+缩小 Pi 的常驻面：内置文档指引与低频可选工具不进入普通请求，Godot 项目会过滤与项目无关的 skill，同时减少常见的工具输出浪费。
+
+## 功能
+
+- 按需提供文档指引：普通请求中移除 Pi 的内置文档指引。`/pi <request>` 会把当前宿主渲染的原生 Pi 文档指引附加到该次运行的用户消息头部（`<pi_docs>` 内），仅用于该次运行及其工具轮次，不改变系统提示词前缀，也不会泄漏到后续请求。自定义或项目文档以及代码块中的示例会保留；强制提示词会在发送前清理。
+- 延迟加载可选工具：会话开始时，从 active 工具列表移除 `mcp`、`web_access`、`grep`、`find`、`ls`，以及 `ctx_batch`、`ctx_batch_execute`、`ctx_execute_file`、`ctx_fetch_and_index`、`ctx_index`、`ctx_resume`、`ctx_stats`、`ctx_doctor`、`ctx_upgrade`、`ctx_purge`、`ctx_insight`。`ctx_execute` 与 `ctx_search` 保持 active。显式传入 `--tools` 会关闭这次初始裁剪。
+- 按需加载器：注册 `load_tools`，按工具名或子串把匹配且可用的可选工具加入 active 列表。加载后的工具在本次会话余下时间保持 active。
+- Godot skill 过滤：在 Godot 项目中，于构建提示词前移除配置指定的 skill 名称。配置位于 agent 级而非项目级；仅当当前目录或向上到最近 `.git` 边界之前存在 `project.godot` 时执行过滤。
+- 紧凑 skill 列表：至少有四个可见 skill 且紧凑形式更短时，用按组排列的名称和完整描述替换 Pi 的冗长 XML 列表。常规的 `<root>/<name>/SKILL.md` 路径按 root 分组，其他路径保持显式列出。以下情况跳过压缩：Codex transport、强制提示词、自定义提示词已包含 `<available_skills>`、其他扩展已占用 `skills` section、没有 sections 对象，或没有可读取 skill 的工具。
+- 批量引导：当所选工具（默认选择同时包含两者）包含 `read` 或 `bash` 时添加结构化 `tool_batching` section，除非使用了强制提示词或该 section 已被占用。独立的只读探索批量发出；有依赖的调用和写操作保持顺序；小范围修改优先使用 edit，而不是整文件写入。
+- 宽输出守卫：当 bash 命令的输出很可能超过 context-mode 固定的 4,096 字节切点时，在执行前拦截，包括过宽的 `sed`/`awk` 范围、整文件 `cat` 类读取、超过 80 行或 4,096 字节的 `head`/`tail`，以及未传 `--head-lines` 或 head 行数超过 80 的 `rtk read`。拦截原因会引导改用更窄的 `read` 或 `ctx_execute`。重定向标准输出、末尾带限制性过滤命令，或可 `stat` 的输入文件合计不足 3,500 字节的命令片段不受拦截。
+- 宽结果上限：对超过 4,096 字节的单文本 `read` 与 `ctx_execute` 结果，将内容截到最多 3,800 字节，保留带行号的头尾片段和续读提示。成功的 `read` 结果偏重头部，成功的 `ctx_execute` 结果偏重尾部；失败结果采用尾部优先的 25/75 头尾预算，以保留位于末尾的诊断信息。多块和图片结果原样通过。
 
 ## 安装
 
+从 npm 安装：
+
 ```bash
-pi install git:github.com/SHAWNSVAN/pi-docs-slim
+pi install npm:@shawsvan/pi-resident-slim
 ```
 
-需要 Pi `>=0.87.1`。若装过上游 `pi-slim` / `@ssk_dev/pi-docs-slim` 先卸掉，
-两者都注册 `/pi`。
+或从 GitHub 安装：
 
-## 相对 kunkun9527/pi-docs-slim 的个人修改
+```bash
+pi install git:github.com/SHAWNSVAN/pi-resident-slim
+```
 
-- 融入独立的 lean-tools 扩展（`extensions/lean-tools.ts`）：可选/管理类工具
-  （`mcp`、context-mode 除 `ctx_execute`/`ctx_search` 外的 `ctx_*`）
-  在会话开始时移出 active 工具列表，schema 不再是每请求成本。
-  模型需要时经 `load_tools` 延迟加载调回（additive，加载后本会话常驻）。
-  显式 `--tools` 参数优先。
-- Godot 项目（按 `project.godot` 检测，无硬编码路径）里滤掉
-  `<agent-dir>/pi-docs-slim/config.json` 中列出的 skill。agent 目录默认
-  `~/.pi/agent`，支持 `PI_CODING_AGENT_DIR`。配置格式：
-  `{"filteredSkills": ["modern-web-guidance", "chrome-extensions"]}`。
-  文件缺失或无效时沿用默认两个 skill；`{"filteredSkills": []}` 关闭过滤。
-  过滤不读取任何项目文件。
-- skill 列表改为紧凑渲染（格式借鉴
-  [pi-cache-optimizer](https://github.com/jiangge/pi-cache-optimizer)，MIT）：
-  名字和完整描述保留，去掉 XML 包裹和重复路径。`<root>/<name>/SKILL.md`
-  布局的按 root 分组，其余显式列路径。通过 Pi 的结构化 `skills` section
-  写入；压不短、Codex transport、forced prompt、或 prompt 已带 skill 列表
-  时跳过。
-- batch 注入段：独立的只读探索（read/grep/只读 bash）同条消息批量发出、
-  依赖与写操作保持顺序、小改动优先 edit。通过结构化 `tool_batching`
-  section 写入。依据是 14 天 session 实测：单发轮次占 89%，连续单发
-  只读轮次上界占工具轮次 13%。
-- read/ctx_execute 大结果上限：超过 context-mode 4,096 字节切点的结果，
-  在 tool_result 钩子里先截成 3,800 字节以内的头尾两段（带 `行号|原文`
-  和续读提示），避免 stub + 重读一轮。错误结果和多块/图片结果不截。
-- 文档瘦身；其余都是上游的，看上游 README。
+只使用其中一个来源，且不要保留其他注册 `/pi` 命令的插件。
 
-## License
+## 要求
 
-MIT。原版 pi-slim © Rob Zolkos；lean fork © kunkun9527；skill 列表格式
-借鉴 pi-cache-optimizer © jiangge。
+- Pi `>=0.87.1`（`@earendil-works/pi-coding-agent`）
+- Node.js `>=20.6.0`
+- 没有其他注册冲突 `/pi` 命令的插件
+
+## 用法
+
+- 运行普通请求时，提示词中不含 Pi 的内置文档指引。
+- 运行 `/pi <request>`，为该次请求附加 Pi 的文档指引：
+
+```text
+/pi explain how extensions are structured
+```
+
+`/pi` 需要非空请求，且 agent 必须处于空闲状态；否则会拒绝发送。实际附带指引时，transcript 会为该次运行记录一条 `pi-docs` 标记。
+
+- 模型需要某个延迟加载的可选工具时，调用 `load_tools` 并传入工具名或子串，例如 `ctx_stats`。只会加入可用且匹配的可选工具。
+
+## 配置
+
+Godot skill 过滤读取 `<agent-dir>/pi-docs-slim/config.json`。`<agent-dir>` 默认为 `~/.pi/agent`，并遵循 `PI_CODING_AGENT_DIR`。当前配置路径仍使用 `pi-docs-slim` 目录名。
+
+```json
+{
+  "filteredSkills": ["modern-web-guidance", "chrome-extensions"]
+}
+```
+
+- 文件缺失或无效时，默认列表为 `modern-web-guidance` 与 `chrome-extensions`。
+- 空数组会关闭过滤：`{"filteredSkills": []}`。
+- 过滤配置在本次会话首次遇到 Godot 项目时延迟加载。此过滤不读取项目内的配置文件。
+
+## 上游与本 fork 的改动
+
+上游链：[robzolkos/pi-slim](https://github.com/robzolkos/pi-slim) → [kunkun9527/pi-docs-slim](https://github.com/kunkun9527/pi-docs-slim) → [SHAWNSVAN/pi-resident-slim](https://github.com/SHAWNSVAN/pi-resident-slim)。
+
+本 fork 保留该上游链的内置文档移除与 `/pi` 命令，并结合功能一节列出的常驻面裁剪与工具输出保护。紧凑 skill 列表格式借鉴 [pi-cache-optimizer](https://github.com/jiangge/pi-cache-optimizer)（MIT）。
+
+## 开发
+
+运行标准测试套件：
+
+```bash
+npm test
+```
+
+该套件覆盖 integration gate、skill 列表压缩、宽输出守卫以及批量与结果上限行为。缺少全局 Pi `>=0.87.1` 或受支持的 `pi-context-view`（`0.6.0` 或 `0.8.x`–`0.10.x`）时，集成测试会跳过。
+
+对真实 Pi 二进制运行端到端检查：
+
+```bash
+node tests/host-e2e.mjs <pi-binary> [extra pi args...]
+```
+
+## 许可证
+
+MIT。见 [LICENSE](LICENSE)。原版 pi-slim © Rob Zolkos；lean fork © kunkun9527；skill 列表格式借鉴 pi-cache-optimizer © jiangge。

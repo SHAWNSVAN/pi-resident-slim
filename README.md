@@ -1,62 +1,91 @@
-# pi-docs-slim
+# pi-resident-slim
 
-Resident-surface trimming for Pi: docs guidance, optional tools, and
-project-irrelevant skills stay out of every request.
+English | [简体中文](README.zh-CN.md)
 
-Upstream chain: [robzolkos/pi-slim](https://github.com/robzolkos/pi-slim) →
-[kunkun9527/pi-docs-slim](https://github.com/kunkun9527/pi-docs-slim) → this
-fork. Full behavior docs live upstream; this README only covers the fork.
+Keeps Pi's resident surface small: built-in documentation guidance and low-frequency optional tools stay out of ordinary requests, project-irrelevant skills are filtered for Godot projects, and common tool-output waste is reduced.
+
+## Features
+
+- Documentation guidance on demand: removes Pi's built-in docs guidance from ordinary requests. `/pi <request>` attaches the current host's native Pi docs guidance to the head of the run's user message (inside `<pi_docs>`) for that run and its tool turns, without changing the system-prompt prefix or leaking into later requests. Custom or project docs and fenced examples are preserved; forced prompts are cleaned before sending.
+- Deferred optional tools: at session start, removes `mcp`, `web_access`, `grep`, `find`, `ls`, and `ctx_batch`, `ctx_batch_execute`, `ctx_execute_file`, `ctx_fetch_and_index`, `ctx_index`, `ctx_resume`, `ctx_stats`, `ctx_doctor`, `ctx_upgrade`, `ctx_purge`, `ctx_insight` from the active tool list. `ctx_execute` and `ctx_search` remain active. An explicit `--tools` flag disables this initial trimming.
+- On-demand loader: registers `load_tools`, which adds matching available optional tools to the active list by name or substring. Loaded tools stay active for the rest of the session.
+- Godot skill filter: in a Godot project, removes configured skill names before the prompt is built. The config is agent-level, not project-level, and filtering only runs when `project.godot` is found in the current directory or an ancestor up to the nearest `.git` boundary.
+- Compact skill list: when at least four visible skills are present and the compact form is shorter, replaces Pi's verbose XML list with grouped names and full descriptions. Conventional `<root>/<name>/SKILL.md` paths are grouped by root; other paths remain explicit. Compression is skipped on the Codex transport, for forced prompts, when a custom prompt already contains `<available_skills>`, when another extension owns the `skills` section, when no sections object exists, or when no skill-reading tool is available.
+- Batch guidance: adds a structured `tool_batching` section when `read` or `bash` is among the selected tools (the default selection includes both), unless a forced prompt is active or the section is already owned. Independent read-only exploration is batched; dependent and mutating calls stay sequential; small edits prefer edit over a whole-file write.
+- Wide-output guard: blocks risky bash commands before execution when their output is likely to exceed context-mode's fixed 4,096-byte cut, including wide `sed`/`awk` ranges, whole-file `cat`-like reads, `head`/`tail` over 80 lines or 4,096 bytes, and `rtk read` without `--head-lines` or with more than 80 head lines. The block points to narrower `read` usage or `ctx_execute`. Command segments that redirect stdout, end in a limiting filter, or read stat-able files totaling under 3,500 bytes are exempt.
+- Wide-result cap: for single-text `read` and `ctx_execute` results over 4,096 bytes, caps the content to at most 3,800 bytes with numbered head and tail segments and a continuation hint. Successful `read` results favor the head and successful `ctx_execute` results favor the tail; failed results use a tail-heavy 25/75 head/tail budget so diagnostics at the end survive. Multi-block and image results pass through unchanged.
 
 ## Install
 
+Install from npm:
+
 ```bash
-pi install git:github.com/SHAWNSVAN/pi-docs-slim
+pi install npm:@shawsvan/pi-resident-slim
 ```
 
-Requires Pi `>=0.87.1`. Remove upstream `pi-slim` / `@ssk_dev/pi-docs-slim`
-first if installed — both register `/pi`.
+Or install from GitHub:
 
-## Personal changes vs kunkun9527/pi-docs-slim
+```bash
+pi install git:github.com/SHAWNSVAN/pi-resident-slim
+```
 
-- Merged the standalone lean-tools extension (`extensions/lean-tools.ts`):
-  optional/admin tools (`mcp`, context-mode `ctx_*` except `ctx_execute`/
-  `ctx_search`) are removed from the active tool list at session start, so
-  their schemas are not per-request cost. The model loads them back on
-  demand via the `load_tools` loader (deferred loading, additive). An explicit `--tools` flag wins.
-- In Godot projects (detected by `project.godot`, no hardcoded paths),
-  skills named in `<agent-dir>/pi-docs-slim/config.json` are filtered out of
-  the system prompt. The agent directory defaults to `~/.pi/agent` and honors
-  `PI_CODING_AGENT_DIR`. Config shape:
-  `{"filteredSkills": ["modern-web-guidance", "chrome-extensions"]}`.
-  When the file is absent or invalid, the default two skills above apply;
-  `{"filteredSkills": []}` disables filtering. Project files are never read
-  for this filter.
-- The skill list is rendered compactly (format adapted from
-  [pi-cache-optimizer](https://github.com/jiangge/pi-cache-optimizer), MIT):
-  names and full descriptions stay, the XML envelope and repeated paths go.
-  Skills under `<root>/<name>/SKILL.md` are grouped by root; other paths are
-  listed explicitly. Written through Pi's structured `skills` section, and
-  skipped when it would not shorten the list, on the Codex transport, for
-  forced prompts, or when the prompt already carries a skill list.
-- Wide-output guard: bash commands likely to exceed context-mode's fixed
-  4,096-byte tool-result cut (wide `sed`/`awk` ranges, bare `cat`, large
-  `head`/`tail`) are blocked with a pointer to read offset/limit or
-  ctx_execute, instead of costing a stub-and-re-read round trip.
-- Batch guidance section: independent read-only exploration (read/grep/
-  read-only bash) goes out in one message, dependent and mutating calls stay
-  sequential, small edits prefer edit over whole-file write. Written through
-  a structured `tool_batching` section. Based on 14 days of measured
-  sessions: 89% single-call turns, consecutive single read-only turns cap at
-  13% of tool turns.
-- Wide read/ctx_execute result cap: results over context-mode's 4,096-byte
-  cut are first capped in a tool_result handler to head+tail within 3,800
-  bytes, with `line|text` numbers and a continuation hint, instead of a stub
-  plus re-read round trip. Failed results are capped tail-heavy (head/tail
-  25/75, diagnostics live at the end) instead of passing through;
-  multi-block/image results still pass through.
-- Slimmed docs; everything else is upstream's — see the upstream README.
+Use one source only, and do not keep another plugin that registers the `/pi` command.
+
+## Requirements
+
+- Pi `>=0.87.1` (`@earendil-works/pi-coding-agent`)
+- Node.js `>=20.6.0`
+- No other plugin registering a conflicting `/pi` command
+
+## Usage
+
+- Run an ordinary request to get a prompt without Pi's built-in documentation guidance.
+- Run `/pi <request>` to attach Pi's documentation guidance to that specific request:
+
+```text
+/pi explain how extensions are structured
+```
+
+`/pi` requires a non-empty request and an idle agent; otherwise it rejects without sending. When the guidance is actually included, the transcript records one `pi-docs` marker for the run.
+
+- When the model needs a deferred optional tool, it calls `load_tools` with a tool name or substring, for example `ctx_stats`. Only available and matching optional tools are added.
+
+## Configuration
+
+Godot skill filtering reads `<agent-dir>/pi-docs-slim/config.json`. `<agent-dir>` defaults to `~/.pi/agent` and honors `PI_CODING_AGENT_DIR`. The current config path keeps the `pi-docs-slim` directory name.
+
+```json
+{
+  "filteredSkills": ["modern-web-guidance", "chrome-extensions"]
+}
+```
+
+- If the file is absent or invalid, the default list is `modern-web-guidance` and `chrome-extensions`.
+- An empty array disables filtering: `{"filteredSkills": []}`.
+- The filter is loaded lazily when a Godot project is first encountered in the session. Project-local config files are not read for this filter.
+
+## Upstream and fork changes
+
+Upstream chain: [robzolkos/pi-slim](https://github.com/robzolkos/pi-slim) → [kunkun9527/pi-docs-slim](https://github.com/kunkun9527/pi-docs-slim) → [SHAWNSVAN/pi-resident-slim](https://github.com/SHAWNSVAN/pi-resident-slim).
+
+This fork retains built-in docs stripping and the `/pi` command from that upstream chain, and combines them with the resident-surface and tool-output protections listed under Features. The compact skill-list format is adapted from [pi-cache-optimizer](https://github.com/jiangge/pi-cache-optimizer) (MIT).
+
+## Development
+
+Run the standard test suite:
+
+```bash
+npm test
+```
+
+The suite covers the integration gate, skill-list compression, wide-output guard, and batch/result-cap behavior. Integration coverage skips when a global Pi `>=0.87.1` or a supported `pi-context-view` (`0.6.0` or `0.8.x`–`0.10.x`) is unavailable.
+
+Run the real-host end-to-end check against a Pi binary:
+
+```bash
+node tests/host-e2e.mjs <pi-binary> [extra pi args...]
+```
 
 ## License
 
-MIT. Original pi-slim © Rob Zolkos; lean fork © kunkun9527; skill-list
-format adapted from pi-cache-optimizer © jiangge.
+MIT. See [LICENSE](LICENSE). Original pi-slim © Rob Zolkos; lean fork © kunkun9527; skill-list format adapted from pi-cache-optimizer © jiangge.
