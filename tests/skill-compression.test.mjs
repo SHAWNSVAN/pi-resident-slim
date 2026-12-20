@@ -258,6 +258,48 @@ test('handler: works from an empty directory without project documents', () => {
   }
 });
 
+test('handler: Godot project cache is keyed by cwd', () => {
+  const godot = mkdtempSync(join(tmpdir(), 'lean-tools-godot-cache-'));
+  const plain = mkdtempSync(join(tmpdir(), 'lean-tools-plain-cache-'));
+  try {
+    writeFileSync(join(godot, 'project.godot'), '');
+    withAgentDir(() => {
+      const { handler } = registerBeforeStart();
+      const webSkills = () => [...four(), skill('modern-web-guidance')];
+      const godotOpts = options({ cwd: godot, skills: webSkills() });
+      handler({ systemPromptOptions: godotOpts }, { cwd: godot, model: undefined });
+      assert.deepEqual(godotOpts.skills.map((s) => s.name), ['alpha', 'beta', 'gamma', 'delta']);
+      const plainOpts = options({ cwd: plain, skills: webSkills() });
+      handler({ systemPromptOptions: plainOpts }, { cwd: plain, model: undefined });
+      assert.ok(plainOpts.skills.some((s) => s.name === 'modern-web-guidance'));
+      const godotAgain = options({ cwd: godot, skills: webSkills() });
+      handler({ systemPromptOptions: godotAgain }, { cwd: godot, model: undefined });
+      assert.deepEqual(godotAgain.skills.map((s) => s.name), ['alpha', 'beta', 'gamma', 'delta']);
+    });
+  } finally {
+    rmSync(godot, { recursive: true, force: true });
+    rmSync(plain, { recursive: true, force: true });
+  }
+});
+
+test('handler: skill compression cache invalidates on options or skill changes', () => {
+  const { handler } = registerBeforeStart();
+  const skills = four();
+  const first = options({ skills });
+  handler({ systemPromptOptions: first }, { cwd: '/tmp/not-godot', model: { api: 'openai-completions' } });
+  assert.match(first.sections.skills, /Use the read tool to load/);
+  const bashOnly = options({ skills, hiddenTools: ['read'] });
+  handler({ systemPromptOptions: bashOnly }, { cwd: '/tmp/not-godot', model: { api: 'openai-completions' } });
+  assert.match(bashOnly.sections.skills, /Use bash to load/);
+  skills[0].description = 'Changed description.';
+  const changed = options({ skills });
+  handler({ systemPromptOptions: changed }, { cwd: '/tmp/not-godot', model: { api: 'openai-completions' } });
+  assert.match(changed.sections.skills, /- alpha: Changed description\./);
+  const codex = options({ skills });
+  handler({ systemPromptOptions: codex }, { cwd: '/tmp/not-godot', model: { api: 'openai-codex-responses' } });
+  assert.equal(codex.sections.skills, undefined);
+});
+
 test('handler: deferred trimming is a no-op when no optional tools are active', () => {
   withAgentDir(() => {
     const { handler, activeCalls } = registerBeforeStart();

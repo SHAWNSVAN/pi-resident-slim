@@ -156,6 +156,26 @@ export function formatSkillsCompressed(skills: Skill[], readTool: SkillFileReadT
   return lines.join("\n");
 }
 
+const skillIds = new WeakMap<object, number>();
+let nextSkillId = 1;
+const skillRenderCache = new Map<string, { fields: string[]; compressed: string; shortens: boolean }>();
+const SKILL_RENDER_CACHE_LIMIT = 16;
+
+function skillId(skill: Skill): number {
+  let id = skillIds.get(skill);
+  if (id === undefined) {
+    id = nextSkillId++;
+    skillIds.set(skill, id);
+  }
+  return id;
+}
+
+function sameFields(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /**
  * Replace Pi's generated skills section with the compressed rendering.
  * Returns whether the section was written; every guard leaves the prompt
@@ -179,8 +199,29 @@ export function compressSkillList(options: BuildSystemPromptOptions, modelApi?: 
   // Without a reader Pi renders no skill list; writing the section would add one.
   const readTool = skillFileReadTool(options);
   if (!readTool) return false;
-  const compressed = formatSkillsCompressed(visible, readTool);
-  if (compressed.length >= formatSkillsVerbose(visible, readTool).length) return false;
+  const fields: string[] = [];
+  const ids: number[] = [];
+  for (const skill of visible) {
+    ids.push(skillId(skill));
+    fields.push(skill.name, skill.description, skill.filePath);
+  }
+  const cacheKey = `${readTool}|${ids.join(",")}`;
+  const cached = skillRenderCache.get(cacheKey);
+  let compressed: string;
+  let shortens: boolean;
+  if (cached && sameFields(cached.fields, fields)) {
+    compressed = cached.compressed;
+    shortens = cached.shortens;
+  } else {
+    compressed = formatSkillsCompressed(visible, readTool);
+    shortens = compressed.length < formatSkillsVerbose(visible, readTool).length;
+    if (skillRenderCache.size >= SKILL_RENDER_CACHE_LIMIT) {
+      const oldest = skillRenderCache.keys().next().value;
+      if (oldest !== undefined) skillRenderCache.delete(oldest);
+    }
+    skillRenderCache.set(cacheKey, { fields, compressed, shortens });
+  }
+  if (!shortens) return false;
   sections.skills = compressed;
   return true;
 }
@@ -398,19 +439,19 @@ export function injectBatchGuidance(options: BuildSystemPromptOptions): boolean 
 
 const RESULT_CAP_BYTES = 3800; // under context-mode's 4,096 cut, header included
 const RESULT_CAP_TRIGGER = 4096;
-const encoder = new TextEncoder();
-const byteLen = (s: string): number => encoder.encode(s).length;
+const decoder = new TextDecoder("utf-8", { fatal: false });
+const byteLen = (s: string): number => Buffer.byteLength(s, "utf8");
 
 function sliceBytes(s: string, maxBytes: number): string {
-  const bytes = encoder.encode(s);
+  const bytes = Buffer.from(s, "utf8");
   if (bytes.length <= maxBytes) return s;
-  return new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, maxBytes));
+  return decoder.decode(bytes.subarray(0, maxBytes));
 }
 
 function sliceBytesTail(s: string, maxBytes: number): string {
-  const bytes = encoder.encode(s);
+  const bytes = Buffer.from(s, "utf8");
   if (bytes.length <= maxBytes) return s;
-  return new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(bytes.length - maxBytes));
+  return decoder.decode(bytes.subarray(bytes.length - maxBytes));
 }
 
 /**
@@ -429,8 +470,18 @@ export function capWideResult(
   if (toolName !== "read" && toolName !== "ctx_execute") return null;
   const totalBytes = byteLen(text);
   if (totalBytes <= RESULT_CAP_TRIGGER) return null;
-  const lines = text.replace(/\n$/, "").split("\n");
+  const body = text.replace(/\n$/, "");
+  const lines = body.split("\n");
   const numbered = lines.map((line, i) => `${startLine + i}|${line}`);
+  const numberedBytes: Array<number | undefined> = new Array(numbered.length);
+  const lineBytes = (index: number): number => {
+    let length = numberedBytes[index];
+    if (length === undefined) {
+      length = byteLen(numbered[index] ?? "");
+      numberedBytes[index] = length;
+    }
+    return length;
+  };
   // Reserve room for header + elision marker; read favors head, ctx_execute
   // favors tail (conclusions and errors land at the end). A failed result's
   // answer is at its end whatever the tool — diagnostic, stack, exit status —
@@ -449,7 +500,7 @@ export function capWideResult(
       `[lean-tools: ${toolName} 失败结果 ${totalBytes} 字节 / 1 行，` +
       `已截断为头尾两段（尾部加权）（行号|原文，edit 时勿带行号前缀）。${hint}]`;
     const headPart = sliceBytes(numbered[0] ?? "", headBudget);
-    const tailPart = sliceBytesTail(text.replace(/\n$/, ""), bodyBudget - headBudget);
+    const tailPart = sliceBytesTail(body, bodyBudget - headBudget);
     let out = `${header}\n${headPart}…\n…${tailPart}`;
     if (byteLen(out) > RESULT_CAP_BYTES) out = sliceBytes(out, RESULT_CAP_BYTES);
     return out;
@@ -458,7 +509,7 @@ export function capWideResult(
   let headCount = 0;
   let used = 0;
   while (headCount < numbered.length) {
-    const cost = byteLen(numbered[headCount] ?? "") + 1;
+    const cost = lineBytes(headCount) + 1;
     if (used + cost > headBudget && headCount > 0) break;
     used += cost;
     headCount++;
@@ -467,22 +518,26 @@ export function capWideResult(
   let tailCount = 0;
   used = 0;
   while (tailCount < numbered.length - headCount) {
-    const cost = byteLen(numbered[numbered.length - 1 - tailCount] ?? "") + 1;
+    const cost = lineBytes(numbered.length - 1 - tailCount) + 1;
     if (used + cost > tailBudget && tailCount > 0) break;
     used += cost;
     tailCount++;
     if (used > tailBudget) break;
   }
   const head = numbered.slice(0, headCount);
+  const headBytes = head.map((_, i) => lineBytes(i));
   const tail = tailCount > 0 ? numbered.slice(numbered.length - tailCount) : [];
-  if (head.length === 1 && byteLen(head[0] ?? "") > headBudget) {
+  const tailBytes = tail.map((_, i) => lineBytes(numbered.length - tailCount + i));
+  if (head.length === 1 && (headBytes[0] ?? 0) > headBudget) {
     head[0] = sliceBytes(head[0] ?? "", headBudget) + "…";
+    headBytes[0] = byteLen(head[0] ?? "");
   }
-  if (tail.length === 1 && byteLen(tail[0] ?? "") > tailBudget) {
+  if (tail.length === 1 && (tailBytes[0] ?? 0) > tailBudget) {
     // Error diagnostics sit at the very end of the line too; keep its tail.
     tail[0] = "…" + (isError
       ? sliceBytesTail(tail[0] ?? "", tailBudget)
       : sliceBytes(tail[0] ?? "", tailBudget));
+    tailBytes[0] = byteLen(tail[0] ?? "");
   }
   const omitted = lines.length - headCount - tailCount;
   const headEnd = startLine + headCount - 1;
@@ -496,20 +551,28 @@ export function capWideResult(
   const marker = omitted > 0
     ? `[…省略 ${omitted} 行（${headEnd + 1}–${tailStart - 1}）…]`
     : "";
-  let out = [header, ...head, ...(marker ? [marker] : []), ...tail].join("\n");
+  const parts = 1 + head.length + (marker ? 1 : 0) + tail.length;
+  let outBytes = byteLen(header) + (marker ? byteLen(marker) : 0) + parts - 1;
+  for (const n of headBytes) outBytes += n;
+  for (const n of tailBytes) outBytes += n;
   // Header length varies with the numbers; trim lines until under cap.
   // Errors trim head first so the diagnostic tail survives; successes trim
   // tail first as before.
-  while (byteLen(out) > RESULT_CAP_BYTES && (isError ? head.length > 1 : tail.length > 1)) {
-    if (isError) head.pop();
-    else tail.shift();
-    out = [header, ...head, ...(marker ? [marker] : []), ...tail].join("\n");
+  while (outBytes > RESULT_CAP_BYTES && (isError ? head.length > 1 : tail.length > 1)) {
+    if (isError) {
+      head.pop();
+      outBytes -= (headBytes.pop() ?? 0) + 1;
+    } else {
+      tail.shift();
+      outBytes -= (tailBytes.shift() ?? 0) + 1;
+    }
   }
-  while (byteLen(out) > RESULT_CAP_BYTES && tail.length > 1) {
+  while (outBytes > RESULT_CAP_BYTES && tail.length > 1) {
     tail.shift();
-    out = [header, ...head, ...(marker ? [marker] : []), ...tail].join("\n");
+    outBytes -= (tailBytes.shift() ?? 0) + 1;
   }
-  if (byteLen(out) > RESULT_CAP_BYTES) out = sliceBytes(out, RESULT_CAP_BYTES);
+  let out = [header, ...head, ...(marker ? [marker] : []), ...tail].join("\n");
+  if (outBytes > RESULT_CAP_BYTES) out = sliceBytes(out, RESULT_CAP_BYTES);
   return out;
 }
 
@@ -517,6 +580,15 @@ export default function leanTools(pi: ExtensionAPI) {
   const explicitTools = process.argv.some(
     (arg) => arg === "--tools" || arg.startsWith("--tools="),
   );
+  const godotCache = new Map<string, boolean>();
+  const cachedIsGodot = (directory: string): boolean => {
+    const cached = godotCache.get(directory);
+    if (cached !== undefined) return cached;
+    const result = isGodotProject(directory);
+    if (godotCache.size >= 64) godotCache.clear();
+    godotCache.set(directory, result);
+    return result;
+  };
   let initialized = false;
   let filteredSkills: Set<string> | undefined;
   // Deferred-tool loader: one small resident schema instead of the whole
@@ -579,7 +651,7 @@ export default function leanTools(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
     injectBatchGuidance(options);
-    if (isGodotProject(ctx.cwd)) {
+    if (cachedIsGodot(ctx.cwd)) {
       filteredSkills ??= loadSkillFilter();
       options.skills = options.skills.filter(
         (skill) => !filteredSkills.has(skill.name),

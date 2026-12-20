@@ -60,7 +60,8 @@ export function learnNativeDocs(options: PromptOptions, render: () => unknown): 
 
 /** Pi's own guidance as this host renders it (or the frozen pre-1.5 wording), not project-owned <docs>. */
 export function isBuiltinDocs(body: string): boolean {
-	return nativeDocs.has(normalize(body)) || isLegacyDocs(body);
+	if (nativeDocs.size > 0 && nativeDocs.has(normalize(body))) return true;
+	return body.includes(LEGACY_HEADER) && isLegacyDocs(body);
 }
 
 // Frozen: the 8-line guidance of Pi 0.87-1.4, kept for old session history and hosts where learning
@@ -85,6 +86,7 @@ function isLegacyDocs(body: string): boolean {
  * `removed` collects the guidance that was stripped (not omission markers), in order.
  */
 export function stripPiDocs(text: string, removed?: string[]): string {
+	if (!text.includes("<docs>") && !text.includes("Pi documentation (read only")) return text;
 	const pattern = /^<([a-z][a-z0-9_-]*)(?:[ \t]+[^>\r\n]*)?>\r?\n|^ {0,3}(`{3,}|~{3,})([^\r\n]*)|^Pi documentation \(read only[^\r\n]*/gm;
 	let fence: string | undefined;
 	for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
@@ -131,22 +133,57 @@ export function isOmitMarkerSection(value: string): boolean {
 	return match?.[1].trim() === OMIT_DOCS;
 }
 
+type Sections = NonNullable<SystemMessage["sections"]>;
+interface SectionsCacheEntry {
+	entries: Array<[string, unknown]>;
+	result: Sections;
+}
+const systemContentCache = new WeakMap<SystemMessage, { source: string; result: string }>();
+const systemBlockCache = new WeakMap<object, { source: string; result: string }>();
+const sectionsCache = new WeakMap<object, SectionsCacheEntry>();
+
+function stripSystemContent(message: SystemMessage, content: string): string {
+	const cached = systemContentCache.get(message);
+	if (cached && cached.source === content) return cached.result;
+	const result = stripPiDocs(content);
+	systemContentCache.set(message, { source: content, result });
+	return result;
+}
+
 /** Return an owned copy; null sections remove docs left by an earlier /pi run. */
 export function cleanSystemMessage(message: SystemMessage): SystemMessage {
-	const content = typeof message.content === "string" ? stripPiDocs(message.content) : message.content.map(block => {
-		const text = stripPiDocs(block.text);
-		if (text === block.text) return block;
-		const { textSignature: _signature, ...rest } = block;
-		return { ...rest, text };
-	});
-	const sections = message.sections && Object.fromEntries(Object.entries(message.sections).map(([name, value]) => {
-		if (value === null) return [name, value];
-		// Keep the marker as built: clearing it here makes Pi's section diff patch the
-		// prompt again on every request, which litters the transcript with empty system messages.
-		if (name === "docs" && isOmitMarkerSection(value)) return [name, value];
-		const clean = name === "docs" && isBuiltinDocs(value) ? "" : stripPiDocs(value);
-		return [name, clean === value ? value : clean || null];
-	}));
+	const content = typeof message.content === "string"
+		? stripSystemContent(message, message.content)
+		: message.content.map(block => {
+			const cached = systemBlockCache.get(block);
+			const text = cached && cached.source === block.text ? cached.result : stripPiDocs(block.text);
+			if (cached?.source !== block.text) systemBlockCache.set(block, { source: block.text, result: text });
+			if (text === block.text) return block;
+			const { textSignature: _signature, ...rest } = block;
+			return { ...rest, text };
+		});
+	let sections: Sections | undefined;
+	if (message.sections) {
+		const source = message.sections;
+		const entries = Object.entries(source);
+		const cached = sectionsCache.get(source);
+		const unchanged = cached && cached.entries.length === entries.length
+			&& entries.every(([name, value], i) => cached.entries[i]![0] === name && cached.entries[i]![1] === value);
+		if (unchanged) {
+			sections = { ...cached.result };
+		} else {
+			const cleaned = Object.fromEntries(entries.map(([name, value]) => {
+				if (value === null) return [name, value];
+				// Keep the marker as built: clearing it here makes Pi's section diff patch the
+				// prompt again on every request, which litters the transcript with empty system messages.
+				if (name === "docs" && isOmitMarkerSection(value)) return [name, value];
+				const clean = name === "docs" && isBuiltinDocs(value) ? "" : stripPiDocs(value);
+				return [name, clean === value ? value : clean || null];
+			})) as Sections;
+			sectionsCache.set(source, { entries, result: { ...cleaned } });
+			sections = cleaned;
+		}
+	}
 	return { ...message, content, ...(sections && { sections }) };
 }
 
