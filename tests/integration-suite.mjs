@@ -418,6 +418,42 @@ test('learning: hosts without a live rendering, ambiguous probes, and failures l
   assert.equal(fresh.isBuiltinDocs('FAKE_NATIVE'), true, 'the same algorithm learns from a live rendering');
 });
 
+test('learning: a learned host skips the probe render until its wording changes', async () => {
+  const fresh = await docsModule();
+  let calls = 0;
+  let docs = 'FIRST_NATIVE';
+  const opts = { cwd: here };
+  const render = () => { calls++; return `A\n<docs>\n${opts.sections.docs ?? docs}\n</docs>\nB`; };
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(calls, 2);
+  assert.equal(fresh.isBuiltinDocs('FIRST_NATIVE'), true);
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(calls, 3, 'the learned wording short-circuits the probe render');
+  docs = 'SECOND_NATIVE';
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(calls, 5, 'changed wording runs a full probe');
+  assert.equal(fresh.isBuiltinDocs('SECOND_NATIVE'), true);
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(calls, 6);
+});
+
+test('learning: failed probes are not cached as success', async () => {
+  const fresh = await docsModule();
+  let calls = 0;
+  let live = false;
+  const opts = { cwd: here };
+  const render = () => { calls++; return live ? `A\n<docs>\n${opts.sections.docs ?? 'LIVE_NATIVE'}\n</docs>\nB` : 'STATIC'; };
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(calls, 2);
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(calls, 4, 'a failed probe retries instead of looking learned');
+  live = true;
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(fresh.isBuiltinDocs('LIVE_NATIVE'), true);
+  fresh.learnNativeDocs(opts, render);
+  assert.equal(calls, 7, 'once learned, the probe is skipped');
+});
+
 test('parser: unwrapped guidance is the frozen legacy wording only and never swallows what follows', () => {
   // Issue #6 suggested accepting 1-9 unwrapped lines; that would also remove the project rule.
   const shorter = nativeBody.split('\n').slice(0, -1).join('\n');

@@ -31,9 +31,16 @@ export function learnNativeDocs(options: PromptOptions, render: () => unknown): 
 		set("customPrompt", undefined);
 		set("sections", {});
 		const plain = render();
+		if (typeof plain !== "string") return;
+		// A successful probe is reused while one plain render still shows the learned wording.
+		if (nativeDocs.size > 0) {
+			const removed: string[] = [];
+			const rest = stripPiDocs(plain, removed);
+			if (removed.length === 1 && nativeDocs.has(normalize(removed[0])) && !rest.includes("<docs>\n")) return;
+		}
 		set("sections", { docs: PROBE });
 		const marked = render();
-		if (typeof plain !== "string" || typeof marked !== "string") return;
+		if (typeof marked !== "string") return;
 		const probe = `<docs>\n${PROBE}\n</docs>`;
 		const at = marked.indexOf(probe);
 		if (at < 0 || marked.indexOf(probe, at + 1) >= 0) return;
