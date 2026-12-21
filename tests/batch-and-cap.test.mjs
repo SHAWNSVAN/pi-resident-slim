@@ -27,7 +27,7 @@ async function loadEntry() {
   }
 }
 
-const { BATCH_GUIDANCE, injectBatchGuidance, capWideResult, default: leanTools } = await loadEntry();
+const { BATCH_GUIDANCE, injectBatchGuidance, capWideResult, normalizeCommandOutput, default: leanTools } = await loadEntry();
 const bytes = (s) => new TextEncoder().encode(s).length;
 const lines = (n, prefix = 'line') =>
   Array.from({ length: n }, (_, i) => `${prefix} ${i + 1} ${'x'.repeat(40)}`).join('\n');
@@ -140,6 +140,74 @@ test('error single huge line keeps its end under cap', () => {
   const out = capWideResult('ctx_execute', text, 1, true);
   assert.ok(out !== null && bytes(out) <= 3800, `capped to ${bytes(out ?? '')} bytes`);
   assert.match(out, /FINAL-DIAGNOSTIC/);
+});
+
+test('command output removes ANSI sequences', () => {
+  const input = '\x1b[31mError\x1b[0m: \x1b[1mbold\x1b[22m\x1b]0;title\x07 done';
+  assert.equal(normalizeCommandOutput('bash', input), 'Error: bold done');
+});
+
+test('command output keeps only the final progress row', () => {
+  assert.equal(normalizeCommandOutput('bash', '10%\r50%\r100%'), '100%');
+  assert.equal(
+    normalizeCommandOutput('bash', 'start\nstep 1\rstep 2\rstep 3\nend'),
+    'start\nstep 3\nend',
+  );
+  assert.equal(normalizeCommandOutput('grep', '\x1b[2K\rdone\r\r'), 'done');
+});
+
+test('command output folds adjacent duplicate rows', () => {
+  assert.equal(
+    normalizeCommandOutput('bash', 'same\nsame\nsame\nother\nsame\nsame'),
+    'same (3x)\nother\nsame (2x)',
+  );
+  assert.equal(normalizeCommandOutput('bash', 'single\n\nsingle'), 'single\n\nsingle');
+});
+
+test('grep rows emit canonical path:line: text format', () => {
+  const input = 'src/a.ts:12:const x = 1\nsrc/a.ts-13-context row\nsrc/b.ts:7:return y\n';
+  assert.equal(
+    normalizeCommandOutput('grep', input),
+    'src/a.ts:12: const x = 1\nsrc/b.ts:7: return y\n',
+  );
+  assert.equal(
+    normalizeCommandOutput('bash', 'src/a.ts:12:const x = 1\nsrc/b.ts:3:y'),
+    'src/a.ts:12: const x = 1\nsrc/b.ts:3: y',
+  );
+  const malformed = 'Error: boom\nsrc/a.ts:12:const x = 1';
+  assert.equal(normalizeCommandOutput('bash', malformed), malformed);
+  assert.equal(normalizeCommandOutput('bash', ''), '');
+});
+
+test('tool_result seam normalizes bash/grep and leaves read/ctx_execute unchanged', () => {
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
+  assert.ok(handler);
+  const bash = handler({
+    toolName: 'bash',
+    content: [{ type: 'text', text: '\x1b[32mok\x1b[0m\r\nok\nok' }],
+  });
+  assert.equal(bash.content[0].text, 'ok (3x)');
+  const grep = handler({
+    toolName: 'grep',
+    content: [{ type: 'text', text: 'src/a.ts:1:foo\nsrc/a.ts:2:bar' }],
+  });
+  assert.equal(grep.content[0].text, 'src/a.ts:1: foo\nsrc/a.ts:2: bar');
+  for (const toolName of ['read', 'ctx_execute']) {
+    const raw = '\x1b[31mkeep\x1b[0m\nsame\nsame\n10%\r100%';
+    const result = handler({
+      toolName,
+      content: [{ type: 'text', text: raw }],
+      input: { offset: 1 },
+    });
+    assert.equal(result, undefined, `${toolName} small result untouched`);
+    const wide = handler({
+      toolName,
+      content: [{ type: 'text', text: lines(300) }],
+      input: { offset: 1 },
+    });
+    assert.equal(wide.content[0].text, capWideResult(toolName, lines(300), 1, false));
+  }
 });
 
 test('load_tools defers optional tools until the model loads them', async () => {

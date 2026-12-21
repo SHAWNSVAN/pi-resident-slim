@@ -461,6 +461,85 @@ function sliceBytesTail(s: string, maxBytes: number): string {
  * first result line (read offset), so numbers and the continuation hint are
  * directly usable.
  */
+const ANSI_SEQUENCE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const GREP_MATCH_ROW = /^(.+?):(\d+): ?(.*)$/;
+const GREP_CONTEXT_ROW = /^(.+?)-(\d+)- ?(.*)$/;
+
+export function formatGrepMatch(path: string, line: number | string, text: string): string {
+  return `${path}:${line}: ${text}`;
+}
+
+function normalizeGrepOutput(text: string, toolName: string): string {
+  const trailingNewline = text.endsWith("\n");
+  const body = trailingNewline ? text.slice(0, -1) : text;
+  const kept: string[] = [];
+  let sawRow = false;
+  let sawMatch = false;
+  let unparsed = false;
+  for (const raw of body.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    const match = GREP_MATCH_ROW.exec(line);
+    if (match) {
+      sawRow = true;
+      sawMatch = true;
+      kept.push(formatGrepMatch(match[1] ?? "", match[2] ?? "", match[3] ?? ""));
+      continue;
+    }
+    if (GREP_CONTEXT_ROW.test(line)) {
+      sawRow = true;
+      continue;
+    }
+    if (line.trim().length > 0) unparsed = true;
+    kept.push(line);
+  }
+  if (!sawRow) return text;
+  if (toolName === "bash" && (unparsed || !sawMatch)) return text;
+  return kept.join("\n") + (trailingNewline ? "\n" : "");
+}
+
+function stripProgressRows(text: string): string {
+  const trailingNewline = text.endsWith("\n");
+  const body = trailingNewline ? text.slice(0, -1) : text;
+  const rows = body.split("\n").map((row) => {
+    if (!row.includes("\r")) return row;
+    const parts = row.split("\r").filter((part) => part.length > 0);
+    return parts[parts.length - 1] ?? "";
+  });
+  return rows.join("\n") + (trailingNewline ? "\n" : "");
+}
+
+function foldAdjacentDuplicates(text: string): string {
+  const trailingNewline = text.endsWith("\n");
+  const body = trailingNewline ? text.slice(0, -1) : text;
+  const rows: string[] = [];
+  let previous: string | undefined;
+  let count = 0;
+  const flush = () => {
+    if (previous === undefined) return;
+    rows.push(count > 1 ? `${previous} (${count}x)` : previous);
+  };
+  for (const row of body.split("\n")) {
+    if (row === previous) {
+      count++;
+      continue;
+    }
+    flush();
+    previous = row;
+    count = 1;
+  }
+  flush();
+  return rows.join("\n") + (trailingNewline ? "\n" : "");
+}
+
+export function normalizeCommandOutput(toolName: string, text: string): string {
+  if (toolName !== "bash" && toolName !== "grep") return text;
+  if (text.length === 0) return text;
+  const withoutAnsi = text.replace(ANSI_SEQUENCE, "");
+  const withoutProgress = stripProgressRows(withoutAnsi);
+  const grepNormalized = normalizeGrepOutput(withoutProgress, toolName);
+  return foldAdjacentDuplicates(grepNormalized);
+}
+
 export function capWideResult(
   toolName: string,
   text: string,
@@ -637,16 +716,21 @@ export default function leanTools(pi: ExtensionAPI) {
     if (reason) return { block: true, reason };
   });
   pi.on("tool_result", (event) => {
-    if (event.toolName !== "read" && event.toolName !== "ctx_execute") return;
+    const commandTool = event.toolName === "bash" || event.toolName === "grep";
+    if (!commandTool && event.toolName !== "read" && event.toolName !== "ctx_execute") return;
     if (!Array.isArray(event.content) || event.content.length !== 1) return;
     const block = event.content[0] as { type?: string; text?: string };
     if (block?.type !== "text" || typeof block.text !== "string") return;
+    const text = commandTool
+      ? normalizeCommandOutput(event.toolName, block.text)
+      : block.text;
     const offset = (event.input as { offset?: unknown } | undefined)?.offset;
     const startLine = event.toolName === "read" && typeof offset === "number" && offset > 0
       ? Math.floor(offset)
       : 1;
-    const capped = capWideResult(event.toolName, block.text, startLine, event.isError === true);
+    const capped = capWideResult(event.toolName, text, startLine, event.isError === true);
     if (capped !== null) return { content: [{ type: "text", text: capped }] };
+    if (commandTool && text !== block.text) return { content: [{ type: "text", text }] };
   });
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
