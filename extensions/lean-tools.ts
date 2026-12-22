@@ -493,7 +493,7 @@ function normalizeGrepOutput(text: string, toolName: string): string {
     kept.push(line);
   }
   if (!sawRow) return text;
-  if (toolName === "bash" && (unparsed || !sawMatch)) return text;
+  if (toolName !== "grep" && (unparsed || !sawMatch)) return text;
   return kept.join("\n") + (trailingNewline ? "\n" : "");
 }
 
@@ -532,7 +532,7 @@ function foldAdjacentDuplicates(text: string): string {
 }
 
 export function normalizeCommandOutput(toolName: string, text: string): string {
-  if (toolName !== "bash" && toolName !== "grep") return text;
+  if (toolName !== "bash" && toolName !== "grep" && toolName !== "ctx_execute") return text;
   if (text.length === 0) return text;
   const withoutAnsi = text.replace(ANSI_SEQUENCE, "");
   const withoutProgress = stripProgressRows(withoutAnsi);
@@ -716,12 +716,12 @@ export default function leanTools(pi: ExtensionAPI) {
     if (reason) return { block: true, reason };
   });
   pi.on("tool_result", (event) => {
-    const commandTool = event.toolName === "bash" || event.toolName === "grep";
-    if (!commandTool && event.toolName !== "read" && event.toolName !== "ctx_execute") return;
+    const normalize = event.toolName === "bash" || event.toolName === "grep" || event.toolName === "ctx_execute";
+    if (!normalize && event.toolName !== "read") return;
     if (!Array.isArray(event.content) || event.content.length !== 1) return;
     const block = event.content[0] as { type?: string; text?: string };
     if (block?.type !== "text" || typeof block.text !== "string") return;
-    const text = commandTool
+    const text = normalize
       ? normalizeCommandOutput(event.toolName, block.text)
       : block.text;
     const offset = (event.input as { offset?: unknown } | undefined)?.offset;
@@ -730,7 +730,7 @@ export default function leanTools(pi: ExtensionAPI) {
       : 1;
     const capped = capWideResult(event.toolName, text, startLine, event.isError === true);
     if (capped !== null) return { content: [{ type: "text", text: capped }] };
-    if (commandTool && text !== block.text) return { content: [{ type: "text", text }] };
+    if (normalize && text !== block.text) return { content: [{ type: "text", text }] };
   });
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;

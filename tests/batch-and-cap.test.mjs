@@ -179,7 +179,21 @@ test('grep rows emit canonical path:line: text format', () => {
   assert.equal(normalizeCommandOutput('bash', ''), '');
 });
 
-test('tool_result seam normalizes bash/grep and leaves read/ctx_execute unchanged', () => {
+test('ctx_execute normalizes ANSI, progress, duplicates, and grep context', () => {
+  const input = '\x1b[31mError\x1b[0m: \x1b[1mbold\x1b[22m\n10%\r50%\r100%\nsame\nsame\nsame';
+  assert.equal(normalizeCommandOutput('ctx_execute', input), 'Error: bold\n100%\nsame (3x)');
+  const grepInput = '\x1b[32msrc/a.ts:12:const x = 1\x1b[0m\nsrc/a.ts-13-context row\nsrc/b.ts:7:return y\n';
+  assert.equal(
+    normalizeCommandOutput('ctx_execute', grepInput),
+    'src/a.ts:12: const x = 1\nsrc/b.ts:7: return y\n',
+  );
+  // Mixed arbitrary output keeps grep-looking rows untouched (same guard as bash).
+  const mixed = 'Error: boom\nsrc/a.ts:12:const x = 1\nsrc/a.ts-13-context row';
+  assert.equal(normalizeCommandOutput('ctx_execute', mixed), mixed);
+  assert.equal(normalizeCommandOutput('read', input), input);
+});
+
+test('tool_result seam normalizes bash/grep/ctx_execute and leaves read unchanged', () => {
   let handler;
   leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
   assert.ok(handler);
@@ -193,21 +207,47 @@ test('tool_result seam normalizes bash/grep and leaves read/ctx_execute unchange
     content: [{ type: 'text', text: 'src/a.ts:1:foo\nsrc/a.ts:2:bar' }],
   });
   assert.equal(grep.content[0].text, 'src/a.ts:1: foo\nsrc/a.ts:2: bar');
-  for (const toolName of ['read', 'ctx_execute']) {
-    const raw = '\x1b[31mkeep\x1b[0m\nsame\nsame\n10%\r100%';
-    const result = handler({
-      toolName,
-      content: [{ type: 'text', text: raw }],
-      input: { offset: 1 },
-    });
-    assert.equal(result, undefined, `${toolName} small result untouched`);
-    const wide = handler({
-      toolName,
-      content: [{ type: 'text', text: lines(300) }],
-      input: { offset: 1 },
-    });
-    assert.equal(wide.content[0].text, capWideResult(toolName, lines(300), 1, false));
-  }
+  const raw = '\x1b[31mkeep\x1b[0m\nsame\nsame\n10%\r100%';
+  // read: byte-exact, same input never normalized, only existing cap applies.
+  const readSmall = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: raw }],
+    input: { offset: 1 },
+  });
+  assert.equal(readSmall, undefined);
+  const readWideRaw = raw + '\n' + lines(300);
+  const readWide = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: readWideRaw }],
+    input: { offset: 1 },
+  });
+  assert.equal(readWide.content[0].text, capWideResult('read', readWideRaw, 1, false));
+  assert.equal(
+    handler({ toolName: 'ctx_execute', content: [{ type: 'text', text: raw }] }).content[0].text,
+    'keep\nsame (2x)\n100%',
+  );
+  // Multi-block ctx_execute results stay untouched.
+  const multi = handler({
+    toolName: 'ctx_execute',
+    content: [{ type: 'text', text: raw }, { type: 'text', text: 'second' }],
+  });
+  assert.equal(multi, undefined);
+});
+
+test('normalized ctx_execute still enters cap and keeps header/hint', () => {
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
+  const raw = '\x1b[32mstart\x1b[0m\n' + lines(300) + '\nsrc/a.ts:1:foo\nsrc/a.ts-2-context\nsrc/b.ts:3:bar\nrepeat\nrepeat';
+  const normalized = normalizeCommandOutput('ctx_execute', raw);
+  assert.notEqual(normalized, raw);
+  const wide = handler({ toolName: 'ctx_execute', content: [{ type: 'text', text: raw }] });
+  assert.equal(wide.content[0].text, capWideResult('ctx_execute', normalized, 1, false));
+  assert.ok(bytes(wide.content[0].text) <= 3800, `capped to ${bytes(wide.content[0].text)} bytes`);
+  assert.ok(wide.content[0].text.includes(
+    `ctx_execute 结果 ${bytes(normalized)} 字节 / ${normalized.split('\n').length} 行`,
+  ));
+  assert.match(wide.content[0].text, /需要完整输出时缩小打印范围重跑。/);
+  assert.match(wide.content[0].text, /^1\|start$/m);
 });
 
 test('load_tools defers optional tools until the model loads them', async () => {
