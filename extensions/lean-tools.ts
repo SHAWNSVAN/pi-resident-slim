@@ -1,6 +1,7 @@
 import type { BuildSystemPromptOptions, ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 // Resident-surface trimming, merged from the standalone lean-tools extension:
@@ -540,6 +541,19 @@ export function normalizeCommandOutput(toolName: string, text: string): string {
   return foldAdjacentDuplicates(grepNormalized);
 }
 
+function saveTempOutput(text: string): string | null {
+  try {
+    const path = join(
+      tmpdir(),
+      `pi-ctx-${process.pid}-${randomBytes(6).toString("hex")}.txt`,
+    );
+    writeFileSync(path, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    return path;
+  } catch {
+    return null;
+  }
+}
+
 export function capWideResult(
   toolName: string,
   text: string,
@@ -549,6 +563,11 @@ export function capWideResult(
   if (toolName !== "read" && toolName !== "ctx_execute") return null;
   const totalBytes = byteLen(text);
   if (totalBytes <= RESULT_CAP_TRIGGER) return null;
+  let ctxHint = "需要完整输出时缩小打印范围重跑。";
+  if (toolName === "ctx_execute") {
+    const path = saveTempOutput(text);
+    if (path !== null) ctxHint = `完整输出已存：${path}（read 分段查看）。`;
+  }
   const body = text.replace(/\n$/, "");
   const lines = body.split("\n");
   const numbered = lines.map((line, i) => `${startLine + i}|${line}`);
@@ -574,7 +593,7 @@ export function capWideResult(
     // tail. Keep the line's head and, tail-heavy, its end.
     const hint = toolName === "read"
       ? `续读中间部分：read offset=${startLine} limit=80。`
-      : "需要完整输出时缩小打印范围重跑。";
+      : ctxHint;
     const header =
       `[lean-tools: ${toolName} 失败结果 ${totalBytes} 字节 / 1 行，` +
       `已截断为头尾两段（尾部加权）（行号|原文，edit 时勿带行号前缀）。${hint}]`;
@@ -623,7 +642,7 @@ export function capWideResult(
   const tailStart = startLine + lines.length - tailCount;
   const hint = toolName === "read"
     ? `续读中间部分：read offset=${headEnd + 1} limit=80。`
-    : "需要完整输出时缩小打印范围重跑。";
+    : ctxHint;
   const header =
     `[lean-tools: ${toolName} ${isError ? "失败" : ""}结果 ${totalBytes} 字节 / ${lines.length} 行，` +
     `已截断为头尾两段${isError ? "（尾部加权）" : ""}（行号|原文，edit 时勿带行号前缀）。${hint}]`;
