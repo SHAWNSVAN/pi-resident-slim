@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -72,47 +72,21 @@ test('wide read capped under context-mode cut with line numbers and hint', () =>
   assert.match(out, /^102\|line 2 x{40}$/m);
 });
 
-test('ctx_execute favors tail, no read hint', () => {
-  const text = lines(299) + '\nFINAL CONCLUSION';
-  const out = capWideResult('ctx_execute', text);
-  assert.ok(out !== null);
-  assert.ok(bytes(out) <= 3800);
-  assert.match(out, /FINAL CONCLUSION/);
-  assert.doesNotMatch(out, /read offset=/);
-});
-
-test('capped ctx_execute writes byte-exact 0600 temp file and hint path', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'lean-capped-ctx-'));
+test('wide ctx_execute result passes through byte-exact with no cap or temp file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lean-passthrough-ctx-'));
   const old = process.env.TMPDIR;
   process.env.TMPDIR = dir;
   try {
-    const text = lines(300) + '\n尾行 END 😀';
-    const out = capWideResult('ctx_execute', text);
-    assert.ok(out !== null && bytes(out) <= 3800);
-    const names = readdirSync(dir);
-    assert.equal(names.length, 1);
-    const path = join(dir, names[0]);
-    assert.ok(out.includes(path), `hint should include ${path}`);
-    assert.equal(readFileSync(path, 'utf8'), text);
-    assert.equal(statSync(path).mode & 0o777, 0o600);
-    unlinkSync(path);
-  } finally {
-    if (old === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = old;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('capped read and uncapped ctx_execute do not write temp files', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'lean-no-temp-'));
-  const old = process.env.TMPDIR;
-  process.env.TMPDIR = dir;
-  try {
-    const readOut = capWideResult('read', lines(300), 101);
-    assert.ok(readOut !== null && bytes(readOut) <= 3800);
-    assert.match(readOut, /续读中间部分：read offset=\d+ limit=80。/);
-    assert.doesNotMatch(readOut, /完整输出已存|pi-ctx-/);
-    assert.equal(capWideResult('ctx_execute', 'x'.repeat(4096)), null);
+    const text = lines(300);
+    assert.ok(bytes(text) > 5000);
+    assert.equal(normalizeCommandOutput('ctx_execute', text), text);
+    assert.equal(capWideResult('ctx_execute', text), null);
+    assert.equal(capWideResult('ctx_execute', text, 1, true), null);
+    let handler;
+    leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
+    assert.ok(handler);
+    const result = handler({ toolName: 'ctx_execute', content: [{ type: 'text', text }] });
+    assert.equal(result, undefined);
     assert.equal(readdirSync(dir).length, 0);
   } finally {
     if (old === undefined) delete process.env.TMPDIR;
@@ -121,17 +95,20 @@ test('capped read and uncapped ctx_execute do not write temp files', () => {
   }
 });
 
-test('ctx_execute temp write failure falls back to old hint', () => {
+test('capped read does not write temp files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lean-no-temp-'));
   const old = process.env.TMPDIR;
-  process.env.TMPDIR = join(tmpdir(), 'lean-missing-dir-does-not-exist');
+  process.env.TMPDIR = dir;
   try {
-    const out = capWideResult('ctx_execute', lines(300));
-    assert.ok(out !== null && bytes(out) <= 3800);
-    assert.match(out, /需要完整输出时缩小打印范围重跑。/);
-    assert.doesNotMatch(out, /完整输出已存/);
+    const readOut = capWideResult('read', lines(300), 101);
+    assert.ok(readOut !== null && bytes(readOut) <= 3800);
+    assert.match(readOut, /续读中间部分：read offset=\d+ limit=80。/);
+    assert.doesNotMatch(readOut, /完整输出已存|pi-ctx-/);
+    assert.equal(readdirSync(dir).length, 0);
   } finally {
     if (old === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = old;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -146,35 +123,29 @@ const numberedLines = (out) =>
   out.split('\n').filter((l) => /^\d+\|/.test(l)).map((l) => parseInt(l, 10));
 
 test('success geometry unchanged (pinned baseline)', () => {
-  // Baseline at 07e21e2 for lines(300): read head 41 / tail 24,
-  // ctx_execute head 25 / tail 39.
+  // Baseline at 07e21e2 for lines(300): read head 41 / tail 24.
   const read = numberedLines(capWideResult('read', lines(300)));
   assert.equal(read.filter((n) => n < 150).length, 41);
   assert.equal(read.filter((n) => n >= 150).length, 24);
-  const ctx = numberedLines(capWideResult('ctx_execute', lines(300)));
-  assert.equal(ctx.filter((n) => n < 150).length, 25);
-  assert.equal(ctx.filter((n) => n >= 150).length, 39);
 });
 
 test('error results capped tail-heavy, diagnostics survive', () => {
-  for (const tool of ['read', 'ctx_execute']) {
-    const text = lines(299) + '\nError: boom at expedition_bench.gd:1234 exit=1';
-    const out = capWideResult(tool, text, 1, true);
-    assert.ok(out !== null, `${tool} error should be capped, not passed through`);
-    assert.ok(bytes(out) <= 3800, `${tool} error capped to ${bytes(out)} bytes`);
-    assert.match(out, /失败结果/);
-    assert.match(out, /尾部加权/);
-    assert.match(out, /Error: boom at expedition_bench\.gd:1234 exit=1/);
-    const nums = numberedLines(out);
-    const head = nums.filter((n) => n < 150).length;
-    const tail = nums.filter((n) => n >= 150).length;
-    assert.ok(tail > head * 2, `${tool} error tail ${tail} should dominate head ${head}`);
-    // Tail share of retained body bytes is at least a third of the whole cap.
-    const tailBytes = out.split('\n')
-      .filter((l) => /^\d+\|/.test(l) && parseInt(l, 10) >= 150)
-      .reduce((sum, l) => sum + bytes(l) + 1, 0);
-    assert.ok(tailBytes >= 3800 / 3, `${tool} error tail bytes ${tailBytes} < cap/3`);
-  }
+  const text = lines(299) + '\nError: boom at expedition_bench.gd:1234 exit=1';
+  const out = capWideResult('read', text, 1, true);
+  assert.ok(out !== null, 'read error should be capped, not passed through');
+  assert.ok(bytes(out) <= 3800, `read error capped to ${bytes(out)} bytes`);
+  assert.match(out, /失败结果/);
+  assert.match(out, /尾部加权/);
+  assert.match(out, /Error: boom at expedition_bench\.gd:1234 exit=1/);
+  const nums = numberedLines(out);
+  const head = nums.filter((n) => n < 150).length;
+  const tail = nums.filter((n) => n >= 150).length;
+  assert.ok(tail > head * 2, `read error tail ${tail} should dominate head ${head}`);
+  // Tail share of retained body bytes is at least a third of the whole cap.
+  const tailBytes = out.split('\n')
+    .filter((l) => /^\d+\|/.test(l) && parseInt(l, 10) >= 150)
+    .reduce((sum, l) => sum + bytes(l) + 1, 0);
+  assert.ok(tailBytes >= 3800 / 3, `read error tail bytes ${tailBytes} < cap/3`);
 });
 
 test('error geometry beats success tail share for read', () => {
@@ -192,7 +163,7 @@ test('small errors and other tools still pass through', () => {
 
 test('error single huge line keeps its end under cap', () => {
   const text = 'x'.repeat(20000) + ' FINAL-DIAGNOSTIC';
-  const out = capWideResult('ctx_execute', text, 1, true);
+  const out = capWideResult('read', text, 1, true);
   assert.ok(out !== null && bytes(out) <= 3800, `capped to ${bytes(out ?? '')} bytes`);
   assert.match(out, /FINAL-DIAGNOSTIC/);
 });
@@ -289,21 +260,16 @@ test('tool_result seam normalizes bash/grep/ctx_execute and leaves read unchange
   assert.equal(multi, undefined);
 });
 
-test('normalized ctx_execute still enters cap and keeps header/hint', () => {
+test('normalized wide ctx_execute is delivered untruncated without cap header', () => {
   let handler;
   leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
   const raw = '\x1b[32mstart\x1b[0m\n' + lines(300) + '\nsrc/a.ts:1:foo\nsrc/a.ts-2-context\nsrc/b.ts:3:bar\nrepeat\nrepeat';
   const normalized = normalizeCommandOutput('ctx_execute', raw);
   assert.notEqual(normalized, raw);
+  assert.ok(bytes(normalized) > 5000);
   const wide = handler({ toolName: 'ctx_execute', content: [{ type: 'text', text: raw }] });
-  const stripTemp = (s) => s.replace(/pi-ctx-\d+-[0-9a-f]+\.txt/g, '<tmp>');
-  assert.equal(stripTemp(wide.content[0].text), stripTemp(capWideResult('ctx_execute', normalized, 1, false)));
-  assert.ok(bytes(wide.content[0].text) <= 3800, `capped to ${bytes(wide.content[0].text)} bytes`);
-  assert.ok(wide.content[0].text.includes(
-    `ctx_execute 结果 ${bytes(normalized)} 字节 / ${normalized.split('\n').length} 行`,
-  ));
-  assert.match(wide.content[0].text, /完整输出已存：.*pi-ctx-\d+-[0-9a-f]+\.txt（read 分段查看）。/);
-  assert.match(wide.content[0].text, /^1\|start$/m);
+  assert.equal(wide.content[0].text, normalized);
+  assert.doesNotMatch(wide.content[0].text, /\[lean-tools:/);
 });
 
 test('load_tools defers optional tools until the model loads them', async () => {

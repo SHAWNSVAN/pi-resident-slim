@@ -1,7 +1,6 @@
 import type { BuildSystemPromptOptions, ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 // Resident-surface trimming, merged from the standalone lean-tools extension:
@@ -415,12 +414,12 @@ export function wideOutputReason(command: unknown, cwd: string = process.cwd()):
 // (read/grep plus read-only bash: git status/diff, grep, ls, cat, wc) cap at
 // 13% of all tool turns. Pi executes a multi-call message in parallel, so a
 // short resident section teaching batching buys back whole turns (and their
-// reasoning). Read/ctx_execute results over context-mode's 4,096-byte cut are
-// 60%/56% of those tools' result tokens; capping them here, in a tool_result
-// handler that runs before context-mode's (package order), turns a stub plus
-// re-read round trip into head+tail with line numbers in one result. The cap
-// stays under 4,096 bytes including header and markers so context-mode does
-// not cut the capped result again.
+// reasoning). Read results over context-mode's 4,096-byte cut are 60% of that
+// tool's result tokens; capping them here, in a tool_result handler that runs
+// before context-mode's (package order), turns a stub plus re-read round trip
+// into head+tail with line numbers in one result. The cap stays under 4,096
+// bytes including header and markers so context-mode does not cut the capped
+// result again.
 export const BATCH_GUIDANCE = [
   "独立的只读探索在同一条消息里批量发出，不要一轮一个：read、只读 bash（grep、git status/diff/log、ls、cat、wc 等）互不依赖时同批发完。例：bash grep 定位 + read 两个文件 + git status，一条消息四个调用。已索引项目（有 codegraph_explore）广域探索先用它，已知精确目标的 bash grep/read 再同批。",
   "有依赖的调用（要看上一个结果才决定下一个）和写操作（edit/write/改状态的 bash）保持顺序，不要为了凑批而猜参数。",
@@ -456,7 +455,7 @@ function sliceBytesTail(s: string, maxBytes: number): string {
 }
 
 /**
- * Cap a wide read/ctx_execute result to head+tail with `123|` line numbers.
+ * Cap a wide read result to head+tail with `123|` line numbers.
  * Returns null when the result should pass through untouched. Retained lines
  * are byte-exact after the number prefix. startLine is the file line of the
  * first result line (read offset), so numbers and the continuation hint are
@@ -541,33 +540,15 @@ export function normalizeCommandOutput(toolName: string, text: string): string {
   return foldAdjacentDuplicates(grepNormalized);
 }
 
-function saveTempOutput(text: string): string | null {
-  try {
-    const path = join(
-      tmpdir(),
-      `pi-ctx-${process.pid}-${randomBytes(6).toString("hex")}.txt`,
-    );
-    writeFileSync(path, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    return path;
-  } catch {
-    return null;
-  }
-}
-
 export function capWideResult(
   toolName: string,
   text: string,
   startLine = 1,
   isError = false,
 ): string | null {
-  if (toolName !== "read" && toolName !== "ctx_execute") return null;
+  if (toolName !== "read") return null;
   const totalBytes = byteLen(text);
   if (totalBytes <= RESULT_CAP_TRIGGER) return null;
-  let ctxHint = "需要完整输出时缩小打印范围重跑。";
-  if (toolName === "ctx_execute") {
-    const path = saveTempOutput(text);
-    if (path !== null) ctxHint = `完整输出已存：${path}（read 分段查看）。`;
-  }
   const body = text.replace(/\n$/, "");
   const lines = body.split("\n");
   const numbered = lines.map((line, i) => `${startLine + i}|${line}`);
@@ -580,22 +561,19 @@ export function capWideResult(
     }
     return length;
   };
-  // Reserve room for header + elision marker; read favors head, ctx_execute
-  // favors tail (conclusions and errors land at the end). A failed result's
-  // answer is at its end whatever the tool — diagnostic, stack, exit status —
-  // so errors flip to tail-heavy for both tools (tail = 75% of body, well
-  // over a third of the whole cap) instead of passing through uncapped.
+  // Reserve room for header + elision marker; read favors head. A failed
+  // result's answer is at its end — diagnostic, stack, exit status — so errors
+  // flip to tail-heavy (tail = 75% of body, well over a third of the whole cap)
+  // instead of passing through uncapped.
   const bodyBudget = RESULT_CAP_BYTES - 360;
-  const headRatio = isError ? 0.25 : toolName === "read" ? 0.62 : 0.38;
+  const headRatio = isError ? 0.25 : 0.62;
   const headBudget = Math.floor(bodyBudget * headRatio);
   if (isError && lines.length === 1) {
     // One huge line: head selection would swallow it whole and leave no
     // tail. Keep the line's head and, tail-heavy, its end.
-    const hint = toolName === "read"
-      ? `续读中间部分：read offset=${startLine} limit=80。`
-      : ctxHint;
+    const hint = `续读中间部分：read offset=${startLine} limit=80。`;
     const header =
-      `[lean-tools: ${toolName} 失败结果 ${totalBytes} 字节 / 1 行，` +
+      `[lean-tools: read 失败结果 ${totalBytes} 字节 / 1 行，` +
       `已截断为头尾两段（尾部加权）（行号|原文，edit 时勿带行号前缀）。${hint}]`;
     const headPart = sliceBytes(numbered[0] ?? "", headBudget);
     const tailPart = sliceBytesTail(body, bodyBudget - headBudget);
@@ -640,11 +618,9 @@ export function capWideResult(
   const omitted = lines.length - headCount - tailCount;
   const headEnd = startLine + headCount - 1;
   const tailStart = startLine + lines.length - tailCount;
-  const hint = toolName === "read"
-    ? `续读中间部分：read offset=${headEnd + 1} limit=80。`
-    : ctxHint;
+  const hint = `续读中间部分：read offset=${headEnd + 1} limit=80。`;
   const header =
-    `[lean-tools: ${toolName} ${isError ? "失败" : ""}结果 ${totalBytes} 字节 / ${lines.length} 行，` +
+    `[lean-tools: read ${isError ? "失败" : ""}结果 ${totalBytes} 字节 / ${lines.length} 行，` +
     `已截断为头尾两段${isError ? "（尾部加权）" : ""}（行号|原文，edit 时勿带行号前缀）。${hint}]`;
   const marker = omitted > 0
     ? `[…省略 ${omitted} 行（${headEnd + 1}–${tailStart - 1}）…]`
