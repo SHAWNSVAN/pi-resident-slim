@@ -379,21 +379,24 @@ test('truncation triggers rotate small multi-file results without dropping rows'
 
 test('unchanged grep output with extras stays under cap', () => {
   const filePaths = ['src/alpha.ts', 'src/beta.ts'];
+  const rounds = 11;
   const rowsFor = (fill) => {
     const rows = [];
-    for (let round = 0; round < 20; round++) {
+    for (let round = 0; round < rounds; round++) {
       for (const path of filePaths) rows.push(`${path}:${round + 1}: ${'x'.repeat(fill)}`);
     }
     return rows;
   };
   let fill = 1;
-  while (bytes(`${rowsFor(fill).join('\n')}\n[Continue with cursor="next"]`) < 4111) fill++;
-  const over = bytes(`${rowsFor(fill).join('\n')}\n[Continue with cursor="next"]`) - 4111;
-  const marker = `[Continue with cursor="next${'c'.repeat(over)}"]`;
-  const unchanged = `${rowsFor(fill).join('\n')}\n${marker}`;
-  assert.equal(bytes(unchanged), 4111);
+  while (bytes(rowsFor(fill + 1).join('\n')) <= 3800) fill++;
+  const baseMarker = '[Continue with cursor="next"]';
+  const marker = `[Continue with cursor="next${'c'.repeat(60 - bytes(baseMarker))}"]`;
+  const allRowsText = rowsFor(fill).join('\n');
+  const unchanged = `${allRowsText}\n${marker}`;
+  assert.ok(bytes(allRowsText) <= 3800, `rows ${bytes(allRowsText)} bytes`);
+  assert.ok(bytes(unchanged) > 3800, `unchanged ${bytes(unchanged)} bytes`);
   const grouped = filePaths.map((path) =>
-    `${path}\n` + Array.from({ length: 20 }, (_, i) => ` ${i + 1}: ${'x'.repeat(fill)}`).join('\n')
+    `${path}\n` + Array.from({ length: rounds }, (_, i) => ` ${i + 1}: ${'x'.repeat(fill)}`).join('\n')
   ).join('\n') + `\n${marker}`;
   assert.ok(bytes(grouped) <= 4096, `input ${bytes(grouped)} bytes`);
   const out = capWideResult('ffgrep', grouped);
