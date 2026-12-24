@@ -272,6 +272,105 @@ test('normalized wide ctx_execute is delivered untruncated without cap header', 
   assert.doesNotMatch(wide.content[0].text, /\[lean-tools:/);
 });
 
+test('wide multi-file grep rotates matches across files before dropping', () => {
+  const input = Array.from({ length: 4 }, (_, file) =>
+    Array.from({ length: 40 }, (_, row) => `src/f${file}.ts:${row + 1}: ${'x'.repeat(60)}`).join('\n')
+  ).join('\n');
+  assert.ok(bytes(input) > 4096);
+  const out = capWideResult('grep', input);
+  assert.ok(out !== null);
+  assert.ok(bytes(out) <= 3800, `capped to ${bytes(out)} bytes`);
+  assert.match(out, /^\[lean-tools: grep 结果 /);
+  assert.match(out, /省略 \d+ 个文件/);
+  assert.match(out, /省略 \d+ 行/);
+  const rows = out.split('\n').filter((line) => /^src\/f\d\.ts:\d+: /.test(line));
+  assert.ok(rows.length > 0);
+  assert.deepEqual(
+    rows.slice(0, 4).map((line) => line.split(':')[0]),
+    ['src/f0.ts', 'src/f1.ts', 'src/f2.ts', 'src/f3.ts'],
+  );
+  assert.match(rows[4] ?? '', /^src\/f0\.ts:2: /);
+  assert.match(out, new RegExp(`省略 ${160 - rows.length} 行`));
+});
+
+test('wide single-file grep/ffgrep results do not rotate or cap', () => {
+  const single = Array.from({ length: 200 }, (_, row) => `src/a.ts:${row + 1}: ${'x'.repeat(60)}`).join('\n');
+  assert.ok(bytes(single) > 4096);
+  assert.equal(capWideResult('grep', single), null);
+  assert.equal(capWideResult('ffgrep', single), null);
+});
+
+test('untruncated multi-file grep/ffgrep results pass through', () => {
+  const small = 'src/a.ts:1: alpha\nsrc/b.ts:2: beta';
+  assert.equal(capWideResult('grep', small), null);
+  assert.equal(capWideResult('ffgrep', small), null);
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
+  assert.equal(handler({ toolName: 'ffgrep', content: [{ type: 'text', text: small }] }), undefined);
+});
+
+test('ffgrep grouped output rotates when wide and formats canonical rows', () => {
+  const grouped = Array.from({ length: 3 }, (_, file) =>
+    `src/g${file}.gd\n` + Array.from({ length: 40 }, (_, row) => ` ${row + 1}: ${'y'.repeat(60)}`).join('\n')
+  ).join('\n\n') + '\n[Continue with cursor="abc"]';
+  assert.ok(bytes(grouped) > 4096);
+  const out = capWideResult('ffgrep', grouped);
+  assert.ok(out !== null);
+  assert.ok(bytes(out) <= 3800, `capped to ${bytes(out)} bytes`);
+  assert.match(out, /^\[lean-tools: ffgrep 结果 /);
+  assert.match(out, /省略 \d+ 个文件/);
+  const rows = out.split('\n').filter((line) => /^src\/g\d\.gd:\d+: y/.test(line));
+  assert.deepEqual(
+    rows.slice(0, 3).map((line) => line.split(':')[0]),
+    ['src/g0.gd', 'src/g1.gd', 'src/g2.gd'],
+  );
+  assert.match(rows[3] ?? '', /^src\/g0\.gd:2: y/);
+});
+
+test('truncation triggers rotate small multi-file results without dropping rows', () => {
+  const cursor = 'src/a.gd\n 1: alpha\n 2: beta\nsrc/b.gd\n 1: gamma\n 2: delta\n[Continue with cursor="next"]';
+  const rotated = capWideResult('ffgrep', cursor);
+  assert.ok(rotated !== null);
+  const lines = rotated.split('\n');
+  assert.deepEqual(lines.slice(0, 4), [
+    'src/a.gd:1: alpha',
+    'src/b.gd:1: gamma',
+    'src/a.gd:2: beta',
+    'src/b.gd:2: delta',
+  ]);
+  assert.match(rotated, /Continue with cursor="next"/);
+
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
+  const limited = handler({
+    toolName: 'grep',
+    content: [{ type: 'text', text: 'src/a.ts:1: one\nsrc/a.ts:2: two\nsrc/b.ts:1: three\nsrc/b.ts:2: four' }],
+    details: { matchLimitReached: 2 },
+  });
+  assert.ok(limited?.content?.[0]?.text);
+  assert.deepEqual(limited.content[0].text.split('\n'), [
+    'src/a.ts:1: one',
+    'src/b.ts:1: three',
+    'src/a.ts:2: two',
+    'src/b.ts:2: four',
+  ]);
+});
+
+test('grep rotation stays under budget for CJK and handles empty/unparsed input', () => {
+  const cjk = Array.from({ length: 3 }, (_, file) =>
+    Array.from({ length: 60 }, (_, row) => `文档/文件${file}.md:${row + 1}: 第${row}行中文内容测试`).join('\n')
+  ).join('\n');
+  const out = capWideResult('grep', cjk);
+  assert.ok(out !== null);
+  assert.ok(bytes(out) <= 3800, `capped to ${bytes(out)} bytes`);
+  assert.doesNotMatch(out, /\uFFFD/);
+  assert.equal(capWideResult('grep', ''), null);
+  assert.equal(capWideResult('ffgrep', ''), null);
+  assert.equal(capWideResult('grep', 'No matches found'), null);
+  assert.equal(capWideResult('grep', 'arbitrary\nwithout\npath rows'), null);
+  assert.equal(capWideResult('ffgrep', 'only header\n 1: no second file'), null);
+});
+
 test('load_tools defers optional tools until the model loads them', async () => {
   let loader;
   let active = ['read', 'bash', 'ctx_execute', 'ctx_search'];

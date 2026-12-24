@@ -540,12 +540,139 @@ export function normalizeCommandOutput(toolName: string, text: string): string {
   return foldAdjacentDuplicates(grepNormalized);
 }
 
+type GrepRow = { path: string; formatted: string };
+
+function parseGrepRows(text: string): { rows: GrepRow[]; extras: string[] } | null {
+  const lines = text.split("\n").map((raw) => raw.replace(ANSI_SEQUENCE, "").replace(/\r$/, ""));
+  const rows: GrepRow[] = [];
+  const extras: string[] = [];
+  for (const line of lines) {
+    if (line.length === 0) continue;
+    const match = GREP_MATCH_ROW.exec(line);
+    if (match) {
+      rows.push({ path: match[1] ?? "", formatted: formatGrepMatch(match[1] ?? "", match[2] ?? "", match[3] ?? "") });
+      continue;
+    }
+    if (GREP_CONTEXT_ROW.test(line)) continue;
+    if (line.trim().startsWith("[") && line.trim().endsWith("]")) extras.push(line);
+  }
+  if (rows.length > 0) return { rows, extras };
+
+  // Grouped search output (ffgrep/ripgrep style): a path header followed by
+  // indented `line: text` matches and `line- text` context rows.
+  let currentPath: string | undefined;
+  for (const line of lines) {
+    if (line.length === 0) continue;
+    const trimmed = line.trim();
+    const match = /^\s*(\d+): ?(.*)$/.exec(line);
+    if (match && currentPath !== undefined) {
+      rows.push({
+        path: currentPath,
+        formatted: formatGrepMatch(currentPath, match[1] ?? "", match[2] ?? ""),
+      });
+      continue;
+    }
+    if (/^\s*\d+- ?/.test(line)) continue;
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      extras.push(line);
+      continue;
+    }
+    if (/^\s/.test(line)) continue;
+    currentPath = line;
+  }
+  return rows.length > 0 ? { rows, extras } : null;
+}
+
+function hasGrepTruncationMarker(text: string): boolean {
+  if (/Continue with cursor/i.test(text)) return true;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line.startsWith("[") || !line.endsWith("]")) continue;
+    if (/limit reached|lines? truncated|Continue with cursor/i.test(line)) return true;
+  }
+  return false;
+}
+
+function capGrepResult(toolName: string, text: string, truncated: boolean): string | null {
+  if (text.length === 0) return null;
+  const totalBytes = byteLen(text);
+  const parsed = parseGrepRows(text);
+  if (!parsed) return null;
+  const rows = parsed.rows;
+  if (rows.length === 0) return null;
+  const groups = new Map<string, GrepRow[]>();
+  for (const row of rows) {
+    const group = groups.get(row.path);
+    if (group) group.push(row);
+    else groups.set(row.path, [row]);
+  }
+  if (groups.size < 2) return null;
+  const triggered = truncated || totalBytes > RESULT_CAP_TRIGGER || hasGrepTruncationMarker(text);
+  if (!triggered) return null;
+
+  const roundRobin: GrepRow[] = [];
+  for (let round = 0; ; round++) {
+    let added = false;
+    for (const group of groups.values()) {
+      const row = group[round];
+      if (row) {
+        roundRobin.push(row);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+  const trailingNewline = text.endsWith("\n");
+  const allRowsText = roundRobin.map((row) => row.formatted).join("\n");
+  const unchangedBudget = byteLen(allRowsText) + (trailingNewline ? 1 : 0) <= RESULT_CAP_BYTES && totalBytes <= RESULT_CAP_TRIGGER;
+  if (unchangedBudget) {
+    const extra = parsed.extras;
+    const out = [allRowsText, ...extra].join("\n");
+    return out + (trailingNewline ? "\n" : "");
+  }
+
+  const totalRows = rows.length;
+  const header = `[lean-tools: ${toolName} 结果 ${totalBytes} 字节 / ${totalRows} 行，多文件截断已按文件轮流保留。]`;
+  const maxMarker = `[…省略 ${groups.size} 个文件，省略 ${totalRows} 行…]`;
+  const rowBudget = RESULT_CAP_BYTES - byteLen(header) - byteLen(maxMarker) - 3;
+  let keepCount = 0;
+  let used = 0;
+  for (const row of roundRobin) {
+    const cost = byteLen(row.formatted) + 1;
+    if (used + cost > rowBudget) break;
+    used += cost;
+    keepCount++;
+  }
+  let keptRowsText = roundRobin.slice(0, keepCount).map((row) => row.formatted).join("\n");
+  if (keepCount === 0 && rowBudget > 0 && roundRobin.length > 0) {
+    keptRowsText = sliceBytes(roundRobin[0]?.formatted ?? "", rowBudget);
+    keepCount = 1;
+  }
+  const keptByPath = new Map<string, number>();
+  for (let i = 0; i < keepCount; i++) {
+    const path = roundRobin[i]?.path ?? "";
+    keptByPath.set(path, (keptByPath.get(path) ?? 0) + 1);
+  }
+  let omittedFiles = 0;
+  for (const [path, group] of groups) {
+    if ((keptByPath.get(path) ?? 0) < group.length) omittedFiles++;
+  }
+  const omittedRows = totalRows - keepCount;
+  const marker = omittedRows > 0 ? `[…省略 ${omittedFiles} 个文件，省略 ${omittedRows} 行…]` : "";
+  const out = [header, ...(keptRowsText ? [keptRowsText] : []), ...(marker ? [marker] : [])].join("\n");
+  return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
+}
+
 export function capWideResult(
   toolName: string,
   text: string,
   startLine = 1,
   isError = false,
+  truncated = false,
 ): string | null {
+  if (toolName === "grep" || toolName === "ffgrep") {
+    return capGrepResult(toolName, text, truncated);
+  }
   if (toolName !== "read") return null;
   const totalBytes = byteLen(text);
   if (totalBytes <= RESULT_CAP_TRIGGER) return null;
@@ -712,7 +839,8 @@ export default function leanTools(pi: ExtensionAPI) {
   });
   pi.on("tool_result", (event) => {
     const normalize = event.toolName === "bash" || event.toolName === "grep" || event.toolName === "ctx_execute";
-    if (!normalize && event.toolName !== "read") return;
+    const grepLike = event.toolName === "grep" || event.toolName === "ffgrep";
+    if (!normalize && !grepLike && event.toolName !== "read") return;
     if (!Array.isArray(event.content) || event.content.length !== 1) return;
     const block = event.content[0] as { type?: string; text?: string };
     if (block?.type !== "text" || typeof block.text !== "string") return;
@@ -723,7 +851,11 @@ export default function leanTools(pi: ExtensionAPI) {
     const startLine = event.toolName === "read" && typeof offset === "number" && offset > 0
       ? Math.floor(offset)
       : 1;
-    const capped = capWideResult(event.toolName, text, startLine, event.isError === true);
+    const details = (event as { details?: Record<string, unknown> }).details;
+    const detailsTruncated = grepLike && details !== undefined && details !== null && (
+      details.matchLimitReached !== undefined || details.truncation !== undefined || details.linesTruncated === true
+    );
+    const capped = capWideResult(event.toolName, text, startLine, event.isError === true, detailsTruncated);
     if (capped !== null) return { content: [{ type: "text", text: capped }] };
     if (normalize && text !== block.text) return { content: [{ type: "text", text }] };
   });
