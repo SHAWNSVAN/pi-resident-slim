@@ -309,6 +309,27 @@ test('untruncated multi-file grep/ffgrep results pass through', () => {
   assert.equal(handler({ toolName: 'ffgrep', content: [{ type: 'text', text: small }] }), undefined);
 });
 
+test('falsey truncation details do not rotate small multi-file results', () => {
+  const input = 'src/a.ts:1: one\nsrc/a.ts:2: two\nsrc/b.ts:1: three\nsrc/b.ts:2: four';
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; } });
+  for (const details of [
+    false,
+    null,
+    { matchLimitReached: 0 },
+    { matchLimitReached: false },
+    { truncation: null },
+    { truncation: { truncated: false } },
+    { linesTruncated: false },
+  ]) {
+    assert.equal(
+      handler({ toolName: 'grep', content: [{ type: 'text', text: input }], details }),
+      undefined,
+      JSON.stringify(details),
+    );
+  }
+});
+
 test('ffgrep grouped output rotates when wide and formats canonical rows', () => {
   const grouped = Array.from({ length: 3 }, (_, file) =>
     `src/g${file}.gd\n` + Array.from({ length: 40 }, (_, row) => ` ${row + 1}: ${'y'.repeat(60)}`).join('\n')
@@ -354,6 +375,32 @@ test('truncation triggers rotate small multi-file results without dropping rows'
     'src/a.ts:2: two',
     'src/b.ts:2: four',
   ]);
+});
+
+test('unchanged grep output with extras stays under cap', () => {
+  const filePaths = ['src/alpha.ts', 'src/beta.ts'];
+  const rowsFor = (fill) => {
+    const rows = [];
+    for (let round = 0; round < 20; round++) {
+      for (const path of filePaths) rows.push(`${path}:${round + 1}: ${'x'.repeat(fill)}`);
+    }
+    return rows;
+  };
+  let fill = 1;
+  while (bytes(`${rowsFor(fill).join('\n')}\n[Continue with cursor="next"]`) < 4111) fill++;
+  const over = bytes(`${rowsFor(fill).join('\n')}\n[Continue with cursor="next"]`) - 4111;
+  const marker = `[Continue with cursor="next${'c'.repeat(over)}"]`;
+  const unchanged = `${rowsFor(fill).join('\n')}\n${marker}`;
+  assert.equal(bytes(unchanged), 4111);
+  const grouped = filePaths.map((path) =>
+    `${path}\n` + Array.from({ length: 20 }, (_, i) => ` ${i + 1}: ${'x'.repeat(fill)}`).join('\n')
+  ).join('\n') + `\n${marker}`;
+  assert.ok(bytes(grouped) <= 4096, `input ${bytes(grouped)} bytes`);
+  const out = capWideResult('ffgrep', grouped);
+  assert.ok(out !== null);
+  assert.ok(bytes(out) <= 3800, `capped to ${bytes(out)} bytes`);
+  assert.match(out, /^\[lean-tools: ffgrep 结果 /);
+  assert.notEqual(out, unchanged);
 });
 
 test('grep rotation stays under budget for CJK and handles empty/unparsed input', () => {

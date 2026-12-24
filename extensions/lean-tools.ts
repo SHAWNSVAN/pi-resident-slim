@@ -624,12 +624,10 @@ function capGrepResult(toolName: string, text: string, truncated: boolean): stri
   }
   const trailingNewline = text.endsWith("\n");
   const allRowsText = roundRobin.map((row) => row.formatted).join("\n");
-  const unchangedBudget = byteLen(allRowsText) + (trailingNewline ? 1 : 0) <= RESULT_CAP_BYTES && totalBytes <= RESULT_CAP_TRIGGER;
-  if (unchangedBudget) {
-    const extra = parsed.extras;
-    const out = [allRowsText, ...extra].join("\n");
-    return out + (trailingNewline ? "\n" : "");
-  }
+  const extra = parsed.extras;
+  const unchangedOut = [allRowsText, ...extra].join("\n") + (trailingNewline ? "\n" : "");
+  const unchangedBudget = byteLen(unchangedOut) <= RESULT_CAP_BYTES && totalBytes <= RESULT_CAP_TRIGGER;
+  if (unchangedBudget) return unchangedOut;
 
   const totalRows = rows.length;
   const header = `[lean-tools: ${toolName} 结果 ${totalBytes} 字节 / ${totalRows} 行，多文件截断已按文件轮流保留。]`;
@@ -852,8 +850,10 @@ export default function leanTools(pi: ExtensionAPI) {
       ? Math.floor(offset)
       : 1;
     const details = (event as { details?: Record<string, unknown> }).details;
-    const detailsTruncated = grepLike && details !== undefined && details !== null && (
-      details.matchLimitReached !== undefined || details.truncation !== undefined || details.linesTruncated === true
+    const detailsTruncated = grepLike && (
+      ((details?.matchLimitReached as number | undefined) ?? 0) > 0 ||
+      (details?.truncation as { truncated?: unknown } | undefined)?.truncated === true ||
+      details?.linesTruncated === true
     );
     const capped = capWideResult(event.toolName, text, startLine, event.isError === true, detailsTruncated);
     if (capped !== null) return { content: [{ type: "text", text: capped }] };
