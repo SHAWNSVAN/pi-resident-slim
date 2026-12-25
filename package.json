@@ -38,7 +38,8 @@
     ]
   },
   "scripts": {
-    "test": "node --test tests/integration-gate.mjs tests/skill-compression.test.mjs tests/wide-output-guard.test.mjs tests/batch-and-cap.test.mjs tests/docs-cleaning.test.mjs"
+    "test": "node --test tests/integration-gate.mjs tests/skill-compression.test.mjs tests/wide-output-guard.test.mjs tests/batch-and-cap.test.mjs tests/docs-cleaning.test.mjs",
+    "check": "npm test"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.87.1"

@@ -208,7 +208,7 @@ export function cleanRequestMessages(messages: Message[]): Message[] {
 
 /** Pi's own guidance, handed to the model inside its own message instead of the system prompt. */
 export function renderDocsBlock(docs: string): string {
-	return `<pi_docs>\nPi's built-in documentation guidance, provided for this request instead of the system prompt:\n${docs}\n</pi_docs>`;
+	return `<pi_docs>\nPi's built-in documentation guidance, included with this message instead of the system prompt:\n${docs}\n</pi_docs>`;
 }
 
 /** Pi's own guidance in a rendered prompt: exactly what stripPiDocs would remove from it. */
@@ -218,45 +218,23 @@ export function extractBuiltinDocs(prompt: string): string | undefined {
 	return removed[0];
 }
 
-/** The /pi run's message; `timestamp` is anchored at message_start so content transforms can't break lookup. */
-export interface RunPrompt { prompt: string; timestamp?: number; rank?: number }
-
 /**
- * Put the guidance in front of the user message that started the /pi run. The system prompt is
- * untouched, so the request keeps the prefix of every earlier request and the provider's prompt
- * cache survives; only this message and what follows it are new tokens. Every turn of the run
- * prepends to the same anchored message, so steering messages (even ones that start with the
- * same text) can't move the guidance and break the prefix cached by the run's earlier turns.
+ * Put the guidance in front of the user message that started the /pi run. Idempotent: a message
+ * already carrying the block is returned unchanged, so message_end transforms can't duplicate it.
  */
-export function prependDocsToRunPrompt(messages: Message[], run: RunPrompt, block: string): Message[] {
-	let index = -1;
-	if (run.timestamp !== undefined) {
-		const matches: number[] = [];
-		for (let i = 0; i < messages.length; i++) {
-			const message = messages[i];
-			if (message.role === "user" && message.timestamp === run.timestamp) matches.push(i);
-		}
-		index = matches[run.rank ?? matches.length - 1] ?? -1;
-	}
-	// Older hosts, or a compaction that dropped the anchor: find the prompt, else the last user message.
-	for (let i = messages.length - 1; index < 0 && i >= 0; i--) {
-		const message = messages[i];
-		if (message.role === "user" && userText(message).startsWith(run.prompt)) index = i;
-	}
-	for (let i = messages.length - 1; index < 0 && i >= 0; i--) if (messages[i].role === "user") index = i;
-	if (index < 0) return messages;
-	run.timestamp = messages[index].timestamp;
-	run.rank = messages.slice(0, index + 1).filter(message => message.role === "user" && message.timestamp === run.timestamp).length - 1;
-	return messages.map((message, i) => i === index ? withDocs(message as UserMessage, block) : message);
+export function injectDocsIntoUserMessage(message: UserMessage, block: string): UserMessage {
+	if (userText(message).includes(block)) return message;
+	if (typeof message.content === "string") return { ...message, content: `${block}\n\n${message.content}` };
+	return { ...message, content: [{ type: "text", text: block }, ...message.content] };
+}
+
+/** Whether any user message in a request carries the guidance block. */
+export function hasDocsGuidance(messages: Message[], block: string): boolean {
+	return messages.some(message => message.role === "user" && userText(message).includes(block));
 }
 
 function userText(message: UserMessage): string {
 	return typeof message.content === "string" ? message.content : message.content.map(part => part.type === "text" ? part.text : "").join("");
-}
-
-function withDocs(message: UserMessage, block: string): UserMessage {
-	if (typeof message.content === "string") return { ...message, content: `${block}\n\n${message.content}` };
-	return { ...message, content: [{ type: "text", text: block }, ...message.content] };
 }
 
 function isEmptySystem(message: SystemMessage): boolean {

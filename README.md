@@ -6,11 +6,11 @@ Keeps Pi's resident surface small: built-in documentation guidance and low-frequ
 
 ## Features
 
-- Documentation guidance on demand: removes Pi's built-in docs guidance from ordinary requests. `/pi <request>` attaches the current host's native Pi docs guidance to the head of the run's user message (inside `<pi_docs>`) for that run and its tool turns, without changing the system-prompt prefix or leaking into later requests. Custom or project docs and fenced examples are preserved; forced prompts are cleaned before sending.
+- Documentation guidance on demand: removes Pi's built-in docs guidance from ordinary requests. `/pi <request>` writes the current host's native Pi docs guidance into that user message once at `message_end` (inside `<pi_docs>`), so Pi persists it in the transcript for the run's tool turns and later turns see the same historical message. The system-prompt prefix stays unchanged, ordinary user messages gain nothing, and custom or project docs and fenced examples are preserved; forced prompts are cleaned before sending.
 - Deferred optional tools: at session start, removes `mcp`, `web_access`, `grep`, `find`, `ls`, and `ctx_batch`, `ctx_batch_execute`, `ctx_execute_file`, `ctx_fetch_and_index`, `ctx_index`, `ctx_resume`, `ctx_stats`, `ctx_doctor`, `ctx_upgrade`, `ctx_purge`, `ctx_insight` from the active tool list. `ctx_execute` and `ctx_search` remain active. An explicit `--tools` flag disables this initial trimming.
 - On-demand loader: registers `load_tools`, which adds matching available optional tools to the active list by name or substring. Loaded tools stay active for the rest of the session.
 - Godot skill filter: in a Godot project, removes configured skill names before the prompt is built. The config is agent-level, not project-level, and filtering only runs when `project.godot` is found in the current directory or an ancestor up to the nearest `.git` boundary.
-- Compact skill list: when at least four visible skills are present and the compact form is shorter, replaces Pi's verbose XML list with grouped names and full descriptions. Conventional `<root>/<name>/SKILL.md` paths are grouped by root; other paths remain explicit. Compression is skipped on the Codex transport, for forced prompts, when a custom prompt already contains `<available_skills>`, when another extension owns the `skills` section, when no sections object exists, or when no skill-reading tool is available.
+- Compact skill list: when at least four visible skills are present and the compact form is shorter, replaces Pi's verbose XML list with grouped names and full descriptions. Conventional `<root>/<name>/SKILL.md` paths are grouped by root; other paths remain explicit. Skills listed in `alwaysSkills` keep their full description text (CRLF normalized to LF) while the rest use the one-line compact form. Rendering is byte-deterministic: stable sorting with tie-breakers, normalized line endings, and per-entry formatting independent of directory traversal, mtimes, or unrelated entries. The compressed section is written directly to Pi's structured `skills` section, so Pi's `appendSystemPrompt` / `contextFiles` merge order cannot roll it back to the verbose list. Compression is skipped on the Codex transport, for forced prompts, when a custom prompt already contains `<available_skills>`, when another extension owns the `skills` section, when no sections object exists, or when no skill-reading tool is available.
 - Batch guidance: adds a structured `tool_batching` section when `read` or `bash` is among the selected tools (the default selection includes both), unless a forced prompt is active or the section is already owned. Independent read-only exploration is batched; dependent and mutating calls stay sequential; small edits prefer edit over a whole-file write.
 - Wide-output guard: blocks risky bash commands before execution when their output is likely to exceed context-mode's fixed 4,096-byte cut, including wide `sed`/`awk` ranges, whole-file `cat`-like reads, `head`/`tail` over 80 lines or 4,096 bytes, and `rtk read` without `--head-lines` or with more than 80 head lines. The block points to narrower `read` usage or `ctx_execute`. Command segments that redirect stdout, end in a limiting filter, or read stat-able files totaling under 3,500 bytes are exempt.
 - Command-output normalization: single-text `bash`, `grep`, and `ctx_execute` results are normalized losslessly: ANSI escapes are stripped, progress rows keep only their final state, adjacent duplicate lines fold into `line (Nx)`, and grep-style context rows become canonical `path:line: text`. Arbitrary mixed output that does not look like grep rows is left unchanged. `read` results are never normalized.
@@ -54,17 +54,19 @@ Use one source only, and do not keep another plugin that registers the `/pi` com
 
 ## Configuration
 
-Godot skill filtering reads `<agent-dir>/pi-docs-slim/config.json`. `<agent-dir>` defaults to `~/.pi/agent` and honors `PI_CODING_AGENT_DIR`. The current config path keeps the `pi-docs-slim` directory name.
+Skill filtering and skill-list rendering read `<agent-dir>/pi-docs-slim/config.json`. `<agent-dir>` defaults to `~/.pi/agent` and honors `PI_CODING_AGENT_DIR`. The current config path keeps the `pi-docs-slim` directory name; config is loaded once on the session's first run (even outside Godot projects), and project-local config files are not read.
 
 ```json
 {
-  "filteredSkills": ["modern-web-guidance", "chrome-extensions"]
+  "filteredSkills": ["modern-web-guidance", "chrome-extensions"],
+  "alwaysSkills": ["behavior-rule-skill"]
 }
 ```
 
-- If the file is absent or invalid, the default list is `modern-web-guidance` and `chrome-extensions`.
-- An empty array disables filtering: `{"filteredSkills": []}`.
-- The filter is loaded lazily when a Godot project is first encountered in the session. Project-local config files are not read for this filter.
+- If the file is absent or invalid, `filteredSkills` defaults to `modern-web-guidance` and `chrome-extensions`, and `alwaysSkills` defaults to empty.
+- An empty array disables filtering (`{"filteredSkills": []}`) or keeps the existing compact rendering for every skill (`{"alwaysSkills": []}`).
+- `alwaysSkills` keeps those skills' full description formatting; other visible skills use the compact one-line form. Each field is validated independently, so an invalid value in one list does not discard the other.
+- `filteredSkills` applies only in Godot projects; `alwaysSkills` applies in every project.
 
 ## Upstream and fork changes
 
@@ -78,6 +80,8 @@ Run the standard test suite:
 
 ```bash
 npm test
+# or
+npm run check
 ```
 
 The suite covers the integration gate, skill-list compression, wide-output guard, and batch/result-cap behavior. Integration coverage skips when a global Pi `>=0.87.1` or a supported `pi-context-view` (`0.6.0` or `0.8.x`–`0.10.x`) is unavailable.

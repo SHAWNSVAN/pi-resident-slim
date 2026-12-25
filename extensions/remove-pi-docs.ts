@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { BeforeAgentStartEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { cleanRequestMessages, extractBuiltinDocs, isBuiltinDocs, learnNativeDocs, OMIT_DOCS, prependDocsToRunPrompt, renderDocsBlock, type RunPrompt, stripPiDocs } from "./docs.ts";
+import { cleanRequestMessages, extractBuiltinDocs, hasDocsGuidance, injectDocsIntoUserMessage, isBuiltinDocs, learnNativeDocs, OMIT_DOCS, renderDocsBlock, stripPiDocs } from "./docs.ts";
 
 /**
- * Transcript marker for a /pi run whose request carried the guidance. Custom entries are rendered
+ * Transcript marker for a /pi run whose message carried the guidance. Custom entries are rendered
  * by this extension and never reach the model, so the marker adds nothing to the prompt.
  */
 const RUN_MARKER = "pi-docs";
@@ -22,16 +22,16 @@ function estimateTokens(text: string): number {
 export default function piSlim(pi: ExtensionAPI) {
 	// Correlate the actual async submission, not whichever input happens to run next.
 	const requests = new AsyncLocalStorage<{ consumed: boolean }>();
-	let docsTail: { run: RunPrompt; block: string; marked?: boolean } | undefined;
+	let docsTail: { timestamp?: number; block: string; injected?: boolean; marked?: boolean } | undefined;
 	let options: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
 
-	// The guidance is added to the request only, so the transcript would otherwise show a plain
-	// user message. This marker row says that a /pi run carried it. The wording names no direction:
-	// compaction or injected messages can separate the marker from the message it belongs to.
+	// The guidance now lives in the /pi user message itself; this marker row still records the run's
+	// estimated token size. The wording names no direction: compaction or injected messages can
+	// separate the marker from the message it belongs to.
 	pi.registerEntryRenderer<RunMarker>(RUN_MARKER, (entry, _options, theme) => {
 		const tokens = entry.data?.tokens;
 		const detail = tokens ? ` (~${tokens} tokens)` : "";
-		return new Text(`${theme.fg("accent", "📖 pi-docs")} ${theme.fg("muted", `this /pi run attached Pi's docs guidance to its request${detail}`)}`, 0, 0);
+		return new Text(`${theme.fg("accent", "📖 pi-docs")} ${theme.fg("muted", `this /pi run attached Pi's docs guidance to its message${detail}`)}`, 0, 0);
 	});
 
 	pi.registerCommand("pi", {
@@ -69,9 +69,9 @@ export default function piSlim(pi: ExtensionAPI) {
 		if (native) options.sections.docs = OMIT_DOCS;
 		// Never return a full systemPrompt or fold tools/rules into customPrompt.
 		// Pi still owns their generation, including refreshes between tool calls.
-		// /pi receives the guidance at the head of its own message instead of in the prompt, so
-		// the request keeps the prefix of earlier requests and the provider's prompt cache holds.
-		if (guidance !== undefined && prompt !== undefined) docsTail = { run: { prompt }, block: renderDocsBlock(guidance) };
+		// /pi receives the guidance at the head of its own message instead of in the prompt; it is
+		// persisted once at message_end, so the system-prompt cache holds across turns.
+		if (guidance !== undefined && prompt !== undefined) docsTail = { block: renderDocsBlock(guidance) };
 	});
 
 	// A forced prompt (another extension returned `systemPrompt`) is final once every
@@ -83,30 +83,37 @@ export default function piSlim(pi: ExtensionAPI) {
 
 	// Anchor the /pi starting user message before message_end transforms (for example
 	// pi-affix prepend) can change the text that content matching would look for.
-	pi.on("message_start", (event, ctx) => {
-		if (!docsTail || docsTail.run.timestamp !== undefined) return;
+	pi.on("message_start", event => {
+		if (!docsTail || docsTail.timestamp !== undefined) return;
 		if (event.message.role !== "user") return;
-		const timestamp = event.message.timestamp;
-		docsTail.run.timestamp = timestamp;
-		docsTail.run.rank = ctx.sessionManager.getEntries().filter(entry =>
-			entry.type === "message" && entry.message.role === "user" && entry.message.timestamp === timestamp
-		).length;
+		docsTail.timestamp = event.message.timestamp;
+	});
+
+	// Write the guidance into the /pi user message once, at message_end, so Pi persists the
+	// final message and later requests read it from the transcript instead of a request patch.
+	pi.on("message_end", event => {
+		if (!docsTail || docsTail.injected) return;
+		if (event.message.role !== "user") return;
+		if (docsTail.timestamp !== undefined && event.message.timestamp !== docsTail.timestamp) return;
+		docsTail.injected = true;
+		const message = injectDocsIntoUserMessage(event.message, docsTail.block);
+		if (message !== event.message) return { message };
 	});
 
 	// The transcript keeps exactly what Pi computed (its next section diff must converge); docs
-	// and the omission marker are removed only from what this request sends.
+	// and the omission marker are removed only from what this request sends. The persisted /pi
+	// message already carries the guidance block, so only request-time system cleanup and the
+	// one-shot marker remain here.
 	pi.on("context_with_system", event => {
 		const messages = cleanRequestMessages(event.messages);
-		if (!docsTail) return { messages };
-		const sent = prependDocsToRunPrompt(messages, docsTail.run, docsTail.block);
 		// Mark the run once, and only after the guidance really went into a request. By now the run's
 		// user message is saved, so the marker lands between it and the reply: forking or /tree from
 		// that message leaves the marker behind, and compaction cuts the same way as without it.
-		if (sent !== messages && !docsTail.marked) {
+		if (docsTail && !docsTail.marked && hasDocsGuidance(messages, docsTail.block)) {
 			docsTail.marked = true;
 			pi.appendEntry(RUN_MARKER, { tokens: estimateTokens(docsTail.block) });
 		}
-		return { messages: sent };
+		return { messages };
 	});
 
 	pi.on("agent_settled", () => { options = undefined; docsTail = undefined; });

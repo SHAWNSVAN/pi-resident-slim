@@ -25,10 +25,25 @@ export const DEFAULT_FILTERED_SKILLS = ["modern-web-guidance", "chrome-extension
 const SKILL_FILTER_CONFIG_DIR = "pi-docs-slim";
 const SKILL_FILTER_CONFIG_FILE = "config.json";
 
-export function loadSkillFilter(): Set<string> {
+export interface SkillConfig {
+  filteredSkills: Set<string>;
+  alwaysSkills: Set<string>;
+}
+
+function parseSkillNames(value: unknown): Set<string> | undefined {
+  if (!Array.isArray(value) || !value.every((name) => typeof name === "string" && name.trim() !== "")) {
+    return undefined;
+  }
+  return new Set(value.map((name) => name.trim()));
+}
+
+export function loadSkillConfig(): SkillConfig {
   const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
   const file = join(agentDir, SKILL_FILTER_CONFIG_DIR, SKILL_FILTER_CONFIG_FILE);
-  const fallback = new Set<string>(DEFAULT_FILTERED_SKILLS);
+  const fallback: SkillConfig = {
+    filteredSkills: new Set<string>(DEFAULT_FILTERED_SKILLS),
+    alwaysSkills: new Set<string>(),
+  };
   let raw: string;
   try {
     raw = readFileSync(file, "utf8");
@@ -36,17 +51,19 @@ export function loadSkillFilter(): Set<string> {
     return fallback;
   }
   try {
-    const parsed = JSON.parse(raw) as { filteredSkills?: unknown } | null;
-    const names = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed.filteredSkills
-      : undefined;
-    if (!Array.isArray(names) || !names.every((name) => typeof name === "string" && name.trim() !== "")) {
-      return fallback;
-    }
-    return new Set(names.map((name) => name.trim()));
+    const parsed = JSON.parse(raw) as { filteredSkills?: unknown; alwaysSkills?: unknown } | null;
+    const object = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+    return {
+      filteredSkills: parseSkillNames(object?.filteredSkills) ?? fallback.filteredSkills,
+      alwaysSkills: parseSkillNames(object?.alwaysSkills) ?? fallback.alwaysSkills,
+    };
   } catch {
     return fallback;
   }
+}
+
+export function loadSkillFilter(): Set<string> {
+  return loadSkillConfig().filteredSkills;
 }
 
 function isGodotProject(directory: string): boolean {
@@ -120,11 +137,23 @@ export function formatSkillsVerbose(skills: Skill[], readTool: SkillFileReadTool
   return lines.join("\n");
 }
 
-export function formatSkillsCompressed(skills: Skill[], readTool: SkillFileReadTool): string {
+const EMPTY_SKILLS: ReadonlySet<string> = new Set();
+const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+function skillDescription(skill: Skill, alwaysSkills: ReadonlySet<string>): string {
+  const raw = skill.description.replace(/\r\n?/g, "\n").trim();
+  return alwaysSkills.has(skill.name) ? raw : raw.replace(/\s+/g, " ");
+}
+
+export function formatSkillsCompressed(
+  skills: Skill[],
+  readTool: SkillFileReadTool,
+  alwaysSkills: ReadonlySet<string> = EMPTY_SKILLS,
+): string {
   const byRoot = new Map<string, Array<{ name: string; description: string }>>();
   const explicit: Array<{ name: string; description: string; filePath: string }> = [];
   for (const skill of skills) {
-    const description = skill.description.replace(/\s+/g, " ").trim();
+    const description = skillDescription(skill, alwaysSkills);
     const skillDir = dirname(skill.filePath);
     const conventional = !skill.filePath.includes("\\")
       && basename(skill.filePath) === "SKILL.md"
@@ -139,17 +168,18 @@ export function formatSkillsCompressed(skills: Skill[], readTool: SkillFileReadT
     byRoot.set(root, list);
   }
 
-  const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
   const lines = skillPreamble(readTool);
   for (const [root, entries] of [...byRoot.entries()].sort(([a], [b]) => compare(a, b))) {
     lines.push("", `## Skills in ${root}/`, `Each skill file is at ${root}/<name>/SKILL.md`, "");
-    for (const entry of entries.sort((a, b) => compare(a.name, b.name))) {
+    for (const entry of entries.sort((a, b) =>
+      compare(a.name, b.name) || compare(a.description, b.description))) {
       lines.push(`- ${entry.name}: ${entry.description}`);
     }
   }
   if (explicit.length > 0) {
     lines.push("", "## Skills with explicit file paths", "");
-    for (const entry of explicit.sort((a, b) => compare(a.filePath, b.filePath))) {
+    for (const entry of explicit.sort((a, b) =>
+      compare(a.filePath, b.filePath) || compare(a.name, b.name) || compare(a.description, b.description))) {
       lines.push(`- ${entry.name} (file: ${entry.filePath}): ${entry.description}`);
     }
   }
@@ -181,7 +211,11 @@ function sameFields(a: string[], b: string[]): boolean {
  * Returns whether the section was written; every guard leaves the prompt
  * exactly as Pi built it.
  */
-export function compressSkillList(options: BuildSystemPromptOptions, modelApi?: string): boolean {
+export function compressSkillList(
+  options: BuildSystemPromptOptions,
+  modelApi?: string,
+  alwaysSkills: ReadonlySet<string> = EMPTY_SKILLS,
+): boolean {
   // Upstream measured GPT (Codex transport) taking longer tool trajectories
   // with the compressed list, for higher total task cost; keep native XML there.
   if (modelApi === "openai-codex-responses") return false;
@@ -199,11 +233,14 @@ export function compressSkillList(options: BuildSystemPromptOptions, modelApi?: 
   // Without a reader Pi renders no skill list; writing the section would add one.
   const readTool = skillFileReadTool(options);
   if (!readTool) return false;
+  const ordered = [...visible].sort((a, b) =>
+    compare(a.filePath, b.filePath) || compare(a.name, b.name)
+    || compare(a.description, b.description) || Number(alwaysSkills.has(a.name)) - Number(alwaysSkills.has(b.name)));
   const fields: string[] = [];
   const ids: number[] = [];
-  for (const skill of visible) {
+  for (const skill of ordered) {
     ids.push(skillId(skill));
-    fields.push(skill.name, skill.description, skill.filePath);
+    fields.push(skill.name, skill.description, skill.filePath, alwaysSkills.has(skill.name) ? "always" : "compact");
   }
   const cacheKey = `${readTool}|${ids.join(",")}`;
   const cached = skillRenderCache.get(cacheKey);
@@ -213,7 +250,7 @@ export function compressSkillList(options: BuildSystemPromptOptions, modelApi?: 
     compressed = cached.compressed;
     shortens = cached.shortens;
   } else {
-    compressed = formatSkillsCompressed(visible, readTool);
+    compressed = formatSkillsCompressed(ordered, readTool, alwaysSkills);
     shortens = compressed.length < formatSkillsVerbose(visible, readTool).length;
     if (skillRenderCache.size >= SKILL_RENDER_CACHE_LIMIT) {
       const oldest = skillRenderCache.keys().next().value;
@@ -789,7 +826,7 @@ export default function leanTools(pi: ExtensionAPI) {
     return result;
   };
   let initialized = false;
-  let filteredSkills: Set<string> | undefined;
+  let skillConfig: SkillConfig | undefined;
   // Deferred-tool loader: one small resident schema instead of the whole
   // optional set. Loading is additive and one-way for the session (Pi
   // records added tools on this result; native defer_loading where the
@@ -862,13 +899,13 @@ export default function leanTools(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
     injectBatchGuidance(options);
+    const config = skillConfig ??= loadSkillConfig();
     if (cachedIsGodot(ctx.cwd)) {
-      filteredSkills ??= loadSkillFilter();
       options.skills = options.skills.filter(
-        (skill) => !filteredSkills.has(skill.name),
+        (skill) => !config.filteredSkills.has(skill.name),
       );
     }
-    compressSkillList(options, ctx.model?.api);
+    compressSkillList(options, ctx.model?.api, config.alwaysSkills);
     if (initialized || explicitTools) return;
     const active = pi.getActiveTools();
     const all = pi.getAllTools?.();

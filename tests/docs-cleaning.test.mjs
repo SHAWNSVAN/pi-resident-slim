@@ -29,11 +29,15 @@ const {
   OMIT_DOCS,
   cleanRequestMessages,
   cleanSystemMessage,
+  hasDocsGuidance,
+  injectDocsIntoUserMessage,
   isBuiltinDocs,
-  prependDocsToRunPrompt,
   renderDocsBlock,
   stripPiDocs,
 } = await loadEntry();
+
+const userText = (message) => typeof message.content === 'string' ? message.content
+  : message.content.map((part) => part.type === 'text' ? part.text : '').join('');
 
 const legacyDocs = () => [
   'Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):',
@@ -118,16 +122,25 @@ test('cleanRequestMessages keeps cached sections isolated across calls', () => {
   assert.equal(messages[0], first[0]);
 });
 
-test('prependDocsToRunPrompt uses timestamp rank when a steering message shares the timestamp', () => {
+test('injectDocsIntoUserMessage is idempotent and preserves message content', () => {
   const block = renderDocsBlock('DOCS');
-  const user = (text, timestamp) => ({ role: 'user', content: `AFFIX_PREFIX\n\n${text}`, timestamp });
-  const reply = { role: 'assistant', content: 'ok', timestamp: 3 };
-  const run = { prompt: 'explain tools', timestamp: 2, rank: 0 };
-  const messages = [user('explain tools', 2), reply, user('explain tools in more depth', 2)];
-  const once = prependDocsToRunPrompt(messages, run, block);
-  assert.ok(once[0].content.startsWith(block), 'the /pi message must carry the guidance');
-  assert.ok(!once[2].content.startsWith(block), 'the steering message must not take the guidance');
-  const twice = prependDocsToRunPrompt(messages, run, block);
-  assert.ok(twice[0].content.startsWith(block));
-  assert.ok(!twice[2].content.startsWith(block));
+  const earlier = { role: 'user', content: [{ type: 'text', text: 'earlier explain themes' }], timestamp: 1 };
+  const trigger = { role: 'user', content: [{ type: 'text', text: 'explain themes' }, { type: 'image', data: 'x', mimeType: 'image/png' }], timestamp: 2 };
+  const reply = { role: 'assistant', content: [{ type: 'text', text: 'ok' }], timestamp: 3 };
+  const messages = [earlier, trigger, reply];
+
+  const withDocs = injectDocsIntoUserMessage(trigger, block);
+  assert.equal(hasDocsGuidance(messages, block), false);
+  assert.deepEqual(withDocs.content[0], { type: 'text', text: block });
+  assert.deepEqual(withDocs.content.slice(1), trigger.content);
+  assert.equal(trigger.content.length, 2, 'the saved message must not grow');
+  assert.equal(hasDocsGuidance([earlier, withDocs, reply], block), true);
+
+  const same = injectDocsIntoUserMessage(withDocs, block);
+  assert.equal(same, withDocs, 'a second pass must not duplicate the guidance');
+  assert.equal(userText(withDocs).split(block).length - 1, 1);
+  assert.equal(injectDocsIntoUserMessage({ role: 'user', content: 'plain question' }, block).content, `${block}\n\nplain question`);
+  // Another transform may have changed whitespace around the block; still only once.
+  const prefixed = { role: 'user', content: `AFFIX_PREFIX\n\n${block}\n\nquestion` };
+  assert.equal(injectDocsIntoUserMessage(prefixed, block), prefixed);
 });

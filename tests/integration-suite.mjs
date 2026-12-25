@@ -172,9 +172,9 @@ function noDocs(value) {
   assert.ok(!text.includes(DOCS_HEADER), 'built-in documentation survived');
   assert.ok(!text.includes('pi-slim:omit'), 'internal omission marker survived');
 }
-// Saved transcripts keep the omission marker so Pi's section diff converges; the guidance must still be gone.
+// Persisted /pi messages keep their <pi_docs> block; everything outside those blocks must be clean.
 function noDocsGuidance(value) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  const text = (typeof value === 'string' ? value : JSON.stringify(value)).replace(/<pi_docs>[\s\S]*?<\/pi_docs>/g, '');
   assert.ok(!text.includes(DOCS_HEADER), 'built-in documentation survived');
 }
 // 0.8.0 Injections lists what a request removed from the session's prompt: docs may appear there,
@@ -198,11 +198,13 @@ const userText = (message) => typeof message.content === 'string' ? message.cont
 function piDocs(request) {
   const hits = request.map((message, i) => message.role === 'user' && userText(message).includes(DOCS_HEADER) ? i : -1).filter(i => i >= 0);
   assert.equal(hits.length, 1, 'exactly one user message carries the guidance');
-  const content = request[hits[0]].content;
-  const head = Array.isArray(content) ? content[0].text : content;
-  assert.ok(head.startsWith(DOCS_BLOCK), 'the guidance must head the message');
+  const text = userText(request[hits[0]]);
+  assert.equal(text.split(DOCS_BLOCK).length - 1, 1, 'the guidance block must not be duplicated');
+  const at = text.indexOf(DOCS_BLOCK);
+  const end = text.indexOf('</pi_docs>', at);
+  assert.ok(at >= 0 && end > at, 'the guidance block must be wrapped in <pi_docs>');
   assert.ok(!currentText(request).includes(DOCS_HEADER), 'the guidance leaked into the system prompt');
-  return { index: hits[0], block: head };
+  return { index: hits[0], block: text.slice(at, end + '</pi_docs>'.length) };
 }
 // Any change to the system messages a request carries invalidates the whole cached prefix.
 function samePrompt(requests, label) {
@@ -252,16 +254,19 @@ test('native next-turn refresh stays dynamic across multiple tool calls', () => 
   noDocs(f.requests); f.viewClean();
 }));
 
-test('/pi sends docs in its own message without freezing later rules, next ordinary request clears them', () => using({ after: [pi => {
+test('/pi sends docs in its own message without freezing later rules; next ordinary request keeps the persisted block only on that message', () => using({ after: [pi => {
   pi.on('before_agent_start', e => { e.systemPromptOptions.sections.later = 'PI_LATE_RULE'; });
 }] }, async f => {
   await f.command('/pi explain extensions');
   assert.equal(f.requests.length, 1);
-  piDocs(f.requests[0]);
+  const first = piDocs(f.requests[0]);
   assert.match(currentText(f.requests[0]), /PI_LATE_RULE/);
   samePrompt(f.requests, '/pi run');
   await f.command('ordinary');
-  noDocs(f.requests[1]); noDocsGuidance(currentText(f.messages())); f.viewClean({ firstRunWasPi: true });
+  assert.deepEqual(piDocs(f.requests[1]), first, 'the persisted /pi block must stay on its own message');
+  assert.ok(!userText(f.requests[1].at(-1)).includes(DOCS_HEADER), 'the ordinary message gained guidance');
+  assert.equal(runMarkers(f.session.sessionManager.getEntries()).length, 1);
+  noDocsGuidance(currentText(f.messages())); f.viewClean({ firstRunWasPi: true });
   samePrompt(f.requests, 'after /pi');
 }));
 test('input interception of /pi cannot leak permission to the next request', () => using({ before: [pi => {
@@ -306,27 +311,35 @@ for (const captureFirst of [false, true]) {
   }
 }
 
-test('ordinary → /pi → ordinary keeps the prompt cached and the docs in one request only', () => using({}, async f => {
+test('ordinary → /pi → ordinary keeps the prompt cached and persists docs on the /pi message', () => using({}, async f => {
   await f.command('first');
   await f.command('/pi explain themes');
   await f.command('last');
   assert.equal(f.requests.length, 3);
-  noDocs(f.requests[0]); piDocs(f.requests[1]); noDocs(f.requests[2]);
+  noDocs(f.requests[0]);
+  const carried = piDocs(f.requests[1]);
+  assert.deepEqual(piDocs(f.requests[2]), carried, 'the persisted /pi block changed in a later request');
+  assert.equal(userText(f.requests[2].at(-1)), 'last', 'the ordinary message gained guidance');
   samePrompt(f.requests, 'ordinary → /pi → ordinary');
   assert.equal(f.messages().filter((message) => message.role === 'system').length, 1, '/pi appended a system prompt patch');
   assert.ok(JSON.stringify(f.requests[2]).includes('explain themes'), 'the /pi question vanished from history');
-  assert.ok(!JSON.stringify(f.requests[2]).includes(DOCS_BLOCK), 'the ephemeral guidance leaked into a later request');
+  const persisted = f.messages().find((message) => message.role === 'user' && userText(message).includes('explain themes'));
+  assert.equal(userText(persisted).split(DOCS_BLOCK).length - 1, 1, 'the saved /pi message lost or duplicated its guidance');
+  assert.equal(piDocs([persisted]).block, carried.block);
   noDocsGuidance(f.messages());
   f.viewClean();
 }));
 
-test('/pi permission survives an asynchronous input transform, but not the next submission', () => using({ before: [pi => {
+test('/pi permission survives an asynchronous input transform, but the next submission gets no new guidance', () => using({ before: [pi => {
   pi.on('input', async e => { await Promise.resolve(); return { action: 'transform', text: `TRANSFORMED ${e.text}` }; });
 }] }, async f => {
   await f.command('/pi explain themes');
-  piDocs(f.requests[0]);
+  const first = piDocs(f.requests[0]);
   assert.ok(JSON.stringify(f.requests[0]).includes('TRANSFORMED explain themes'));
-  await f.command('ordinary'); noDocs(f.requests[1]);
+  await f.command('ordinary');
+  assert.deepEqual(piDocs(f.requests[1]), first, 'the persisted /pi block must stay unchanged');
+  assert.ok(userText(f.requests[1].at(-1)).endsWith('ordinary'), 'the next submission was not transformed');
+  assert.ok(!userText(f.requests[1].at(-1)).includes(DOCS_HEADER), 'the next submission gained guidance');
   samePrompt(f.requests, 'transformed /pi');
 }));
 
@@ -344,14 +357,17 @@ test('/pi keeps the guidance on one message across tool turns; ordinary requests
 }], replies: n => n === 1 || n === 3 ? { content: [{ type: 'toolCall', id: `noop-${n}`, name: 'switch_tools', arguments: {} }], stopReason: 'toolUse' } : undefined }, async f => {
   await f.command('/pi explain tools');
   assert.equal(f.requests.length, 2);
-  assert.deepEqual(f.requests.map(piDocs)[1], f.requests.map(piDocs)[0], 'the guidance must stay on the same message so the prefix stays cached');
+  const first = piDocs(f.requests[0]);
+  assert.deepEqual(piDocs(f.requests[1]), first, 'the guidance must stay on the same message so the prefix stays cached');
   assert.equal(runMarkers(f.session.sessionManager.getEntries()).length, 1, 'tool turns of one /pi run must add one marker, not one per request');
   samePrompt(f.requests, '/pi tool turns');
   await f.command('ordinary');
   assert.equal(f.requests.length, 4);
-  for (const msgs of f.requests.slice(2)) noDocs(msgs);
+  for (const msgs of f.requests.slice(2)) assert.deepEqual(piDocs(msgs), first, 'the guidance moved or duplicated after the run');
   for (const msgs of f.requests) assert.equal(msgs.filter((message) => message.role === 'system').length, 1);
   assert.equal(savedDocs(f.messages()), `<docs>\n${OMIT_DOCS}\n</docs>`);
+  const persisted = askedEntry(f.session.sessionManager.getEntries(), 'explain tools');
+  assert.equal(userText(persisted.message).split(DOCS_BLOCK).length - 1, 1);
   f.viewClean({ firstRunWasPi: true });
 }));
 
@@ -370,7 +386,7 @@ test('ordinary requests reuse one system message instead of appending a patch pe
 
 // moduleCache: false gives every import its own learned-guidance state.
 const docsModule = () => jiti.import(resolve(here, '../extensions/docs.ts'));
-const { cleanRequestMessages, cleanSystemMessage, extractBuiltinDocs, learnNativeDocs, OMIT_DOCS, prependDocsToRunPrompt, renderDocsBlock, stripPiDocs } = await docsModule();
+const { cleanRequestMessages, cleanSystemMessage, extractBuiltinDocs, hasDocsGuidance, injectDocsIntoUserMessage, learnNativeDocs, OMIT_DOCS, renderDocsBlock, stripPiDocs } = await docsModule();
 const nativeBody = nativeDocs.slice('<docs>\n'.length, -'\n</docs>'.length);
 // Pi 0.87-1.4 wording, recognized without learning; Pi 1.5 and other builds (Pi-Bolt) reword it.
 const legacyWording = nativeBody.startsWith('Pi documentation (read only when the user asks about pi itself,');
@@ -654,38 +670,19 @@ test('extractBuiltinDocs reads Pi\'s own section, never a custom or quoted copy'
   assert.equal(extractBuiltinDocs(`<example>\n${nativeDocs}\n</example>`), undefined);
 });
 
-test('the guidance heads the /pi message, falls back to the last user message, and touches nothing else', () => {
+test('the guidance is injected once into the anchored message and touches nothing else', () => {
   const block = renderDocsBlock('DOCS');
   const earlier = { role: 'user', content: [{ type: 'text', text: 'earlier explain themes' }], timestamp: 1 };
   const trigger = { role: 'user', content: [{ type: 'text', text: 'explain themes' }, { type: 'image', data: 'x', mimeType: 'image/png' }], timestamp: 2 };
   const reply = { role: 'assistant', content: [{ type: 'text', text: 'ok' }], timestamp: 3 };
-  const messages = [earlier, trigger, reply];
-
-  const withDocs = prependDocsToRunPrompt(messages, { prompt: 'explain themes' }, block);
-  assert.equal(withDocs[0], earlier); assert.equal(withDocs[2], reply);
-  assert.deepEqual(withDocs[1].content[0], { type: 'text', text: block });
-  assert.deepEqual(withDocs[1].content.slice(1), trigger.content);
+  const withDocs = injectDocsIntoUserMessage(trigger, block);
+  assert.equal(hasDocsGuidance([earlier, trigger, reply], block), false);
+  assert.equal(hasDocsGuidance([earlier, withDocs, reply], block), true);
+  assert.deepEqual(withDocs.content[0], { type: 'text', text: block });
+  assert.deepEqual(withDocs.content.slice(1), trigger.content);
   assert.equal(trigger.content.length, 2, 'the saved message must not grow');
-
-  assert.equal(prependDocsToRunPrompt([{ role: 'user', content: 'plain question' }], { prompt: 'plain question' }, block)[0].content, `${block}\n\nplain question`);
-  // A queued next-turn message or a compaction can move the prompt; the last user message keeps
-  // the cached prefix intact either way.
-  assert.ok(userText(prependDocsToRunPrompt([earlier, reply], { prompt: 'gone' }, block)[0]).startsWith(block));
-  assert.equal(prependDocsToRunPrompt([reply], { prompt: 'gone' }, block)[0], reply);
-});
-
-test('the guidance stays anchored to the first message it was given to', () => {
-  const block = renderDocsBlock('DOCS');
-  const u = (text, timestamp) => ({ role: 'user', content: [{ type: 'text', text }], timestamp });
-  const reply = { role: 'assistant', content: [{ type: 'text', text: 'ok' }], timestamp: 3 };
-  const run = { prompt: 'explain' };
-  const at = (messages) => messages.findIndex((m) => m.role === 'user' && userText(m).startsWith(block));
-  assert.equal(at(prependDocsToRunPrompt([u('earlier', 1), u('explain', 2), reply], run, block)), 1);
-  // A steering message that starts with the same text must not take the guidance away.
-  assert.equal(at(prependDocsToRunPrompt([u('earlier', 1), u('explain', 2), reply, u('explain more', 4)], run, block)), 1);
-  // A compaction that drops the anchored message re-anchors once, then stays put.
-  assert.equal(at(prependDocsToRunPrompt([u('summary', 5), u('explain more', 4)], run, block)), 1);
-  assert.equal(at(prependDocsToRunPrompt([u('summary', 5), u('explain more', 4), reply, u('explain again', 6)], run, block)), 1);
+  assert.equal(injectDocsIntoUserMessage(withDocs, block), withDocs, 'a second pass must not duplicate guidance');
+  assert.equal(injectDocsIntoUserMessage({ role: 'user', content: 'plain question' }, block).content, `${block}\n\nplain question`);
 });
 
 test('/pi keeps the guidance on its own message when a steering message starts with the same text', () => using({ after: [pi => {

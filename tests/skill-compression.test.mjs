@@ -25,7 +25,17 @@ async function loadEntry() {
     return createJiti(import.meta.url, { moduleCache: false, fsCache: false }).import(entry);
   }
 }
-const { compressSkillList, formatSkillsCompressed, formatSkillsVerbose, loadSkillFilter, DEFAULT_FILTERED_SKILLS, default: leanTools } = await loadEntry();
+const { compressSkillList, formatSkillsCompressed, formatSkillsVerbose, loadSkillConfig, loadSkillFilter, DEFAULT_FILTERED_SKILLS, default: leanTools } = await loadEntry();
+
+async function loadBuildSystemPrompt() {
+  try {
+    const entry = fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'));
+    return await import(pathToFileURL(resolve(dirname(entry), 'core/system-prompt.js')));
+  } catch {
+    return undefined;
+  }
+}
+const piSystemPrompt = await loadBuildSystemPrompt();
 
 const skill = (name, root = '/home/u/.pi/agent/skills', description = `Does ${name} things.`) =>
   ({ name, description, filePath: `${root}/${name}/SKILL.md` });
@@ -98,6 +108,63 @@ test('description whitespace collapses to one bullet line', () => {
   const folded = skill('alpha', '/r', 'First line\n  second line\tthird.');
   const out = formatSkillsCompressed([folded, skill('beta'), skill('gamma'), skill('delta')], 'read');
   assert.ok(out.includes('- alpha: First line second line third.'));
+});
+
+test('alwaysSkills keeps full descriptions; other skills keep the compact form', () => {
+  const rule = skill('alpha', '/r', 'First  line\r\n  second\tline.');
+  const utility = skill('beta', '/r', 'First  line\r\n  second\tline.');
+  const skills = [rule, utility, skill('gamma', '/r'), skill('delta', '/r')];
+  const out = formatSkillsCompressed(skills, 'read', new Set(['alpha']));
+  assert.ok(out.includes('- alpha: First  line\n  second\tline.'));
+  assert.ok(out.includes('- beta: First line second line.'));
+  assert.ok(!out.includes('\r'), 'CRLF must be normalized');
+  const defaultOut = formatSkillsCompressed(skills, 'read');
+  assert.equal(formatSkillsCompressed(skills, 'read', new Set()), defaultOut, 'an empty always list keeps the current format');
+  assert.ok(defaultOut.includes('- alpha: First line second line.'));
+});
+
+test('skill rendering is byte-deterministic across order, line endings, and unrelated entries', () => {
+  const base = [skill('beta'), skill('alpha'), skill('gamma'), skill('delta')];
+  const first = formatSkillsCompressed(base, 'read');
+  assert.equal(formatSkillsCompressed([...base].reverse(), 'read'), first, 'traversal order changed the bytes');
+  const ruleLf = skill('rule', '/r', 'Line one\nLine two');
+  const ruleCrlf = { ...ruleLf, description: 'Line one\r\nLine two', mtime: 123 };
+  const others = [skill('beta', '/r'), skill('gamma', '/r'), skill('delta', '/r')];
+  assert.equal(
+    formatSkillsCompressed([ruleCrlf, ...others], 'read', new Set(['rule'])),
+    formatSkillsCompressed([...others].reverse().concat(ruleLf), 'read', new Set(['rule'])),
+    'line endings or input order changed always-skill bytes',
+  );
+  const duplicateA = { ...skill('dup', '/r'), description: 'AAA' };
+  const duplicateB = { ...skill('dup', '/r'), description: 'BBB' };
+  assert.equal(
+    formatSkillsCompressed([duplicateA, duplicateB], 'read'),
+    formatSkillsCompressed([duplicateB, duplicateA], 'read'),
+    'equal sort keys kept input order',
+  );
+  const withNewEntry = formatSkillsCompressed([...base, skill('aaa-new')], 'read');
+  const withRemovedEntry = formatSkillsCompressed(base.filter((item) => item.name !== 'gamma'), 'read');
+  for (const skillName of ['alpha', 'beta', 'delta']) {
+    const line = first.split('\n').find((row) => row.startsWith(`- ${skillName}:`));
+    assert.ok(withNewEntry.split('\n').includes(line), 'adding an entry rewrote an unchanged skill');
+  }
+  for (const skillName of ['alpha', 'delta']) {
+    const line = first.split('\n').find((row) => row.startsWith(`- ${skillName}:`));
+    assert.ok(withRemovedEntry.split('\n').includes(line), 'removing an entry rewrote an unchanged skill');
+  }
+});
+
+test('compression cache invalidates when alwaysSkills membership changes', () => {
+  const roles = [skill('alpha', '/r', 'Line one\nLine two'), skill('beta', '/r'), skill('gamma', '/r'), skill('delta', '/r')];
+  const withAlways = options({ skills: roles });
+  assert.equal(compressSkillList(withAlways, 'openai-completions', new Set(['alpha'])), true);
+  assert.ok(withAlways.sections.skills.includes('- alpha: Line one\nLine two'));
+  const compact = options({ skills: roles });
+  assert.equal(compressSkillList(compact, 'openai-completions'), true);
+  assert.ok(compact.sections.skills.includes('- alpha: Line one Line two'));
+  const reordered = options({ skills: [...roles].reverse() });
+  assert.equal(compressSkillList(reordered, 'openai-completions', new Set(['alpha'])), true);
+  assert.equal(reordered.sections.skills, withAlways.sections.skills, 'cache or order changed the bytes');
 });
 
 test('reader wording follows the available tools', () => {
@@ -196,6 +263,50 @@ test('skill filter config: valid file overrides defaults, empty array disables',
     writeSkillConfig(agentDir, { filteredSkills: [] });
     assert.equal(loadSkillFilter().size, 0);
   });
+});
+
+test('skill config: alwaysSkills defaults empty, validates independently, and keeps filteredSkills compatibility', () => {
+  withAgentDir((agentDir) => {
+    assert.deepEqual([...loadSkillConfig().alwaysSkills], []);
+    writeSkillConfig(agentDir, { filteredSkills: [' custom-skill '], alwaysSkills: [' alpha ', 'rule'] });
+    const both = loadSkillConfig();
+    assert.deepEqual([...both.filteredSkills], ['custom-skill']);
+    assert.deepEqual([...both.alwaysSkills], ['alpha', 'rule']);
+    writeSkillConfig(agentDir, { filteredSkills: ['custom-skill'], alwaysSkills: ['alpha', ''] });
+    const invalidAlways = loadSkillConfig();
+    assert.deepEqual([...invalidAlways.filteredSkills], ['custom-skill'], 'invalid alwaysSkills must not discard filteredSkills');
+    assert.equal(invalidAlways.alwaysSkills.size, 0);
+    writeSkillConfig(agentDir, { filteredSkills: [1], alwaysSkills: ['alpha'] });
+    const invalidFilter = loadSkillConfig();
+    assert.deepEqual([...invalidFilter.filteredSkills].sort(), [...DEFAULT_FILTERED_SKILLS].sort());
+    assert.deepEqual([...invalidFilter.alwaysSkills], ['alpha'], 'invalid filteredSkills must not discard alwaysSkills');
+  });
+});
+
+test('handler: alwaysSkills config preserves behavior descriptions while filteredSkills still removes skills', () => {
+  const plain = mkdtempSync(join(tmpdir(), 'lean-tools-always-plain-'));
+  const godot = mkdtempSync(join(tmpdir(), 'lean-tools-always-godot-'));
+  try {
+    writeFileSync(join(godot, 'project.godot'), '');
+    withAgentDir((agentDir) => {
+      writeSkillConfig(agentDir, { filteredSkills: ['beta'], alwaysSkills: ['alpha'] });
+      const { handler } = registerBeforeStart();
+      const rule = skill('alpha', '/r', 'Rule  one\r\n  Rule two');
+      const skills = [rule, skill('beta', '/r'), skill('gamma', '/r'), skill('delta', '/r'), skill('epsilon', '/r')];
+      const nonGodot = options({ cwd: plain, skills });
+      handler({ systemPromptOptions: nonGodot }, { cwd: plain, model: undefined });
+      assert.ok(nonGodot.sections.skills.includes('- alpha: Rule  one\n  Rule two'));
+      assert.ok(nonGodot.sections.skills.includes('- beta: Does beta things.'));
+      const godotOpts = options({ cwd: godot, skills });
+      handler({ systemPromptOptions: godotOpts }, { cwd: godot, model: undefined });
+      assert.ok(!godotOpts.skills.some((item) => item.name === 'beta'));
+      assert.ok(!godotOpts.sections.skills.includes('- beta:'));
+      assert.ok(godotOpts.sections.skills.includes('- alpha: Rule  one\n  Rule two'));
+    });
+  } finally {
+    rmSync(plain, { recursive: true, force: true });
+    rmSync(godot, { recursive: true, force: true });
+  }
 });
 
 test('handler: configured Godot filter replaces defaults and ignores project files', () => {
@@ -321,4 +432,24 @@ test('handler: non-Godot projects keep web skills, compressed', () => {
   const opts = options({ skills: [...four(), skill('modern-web-guidance')] });
   handler({ systemPromptOptions: opts }, { cwd: '/tmp/not-godot', model: undefined });
   assert.ok(opts.sections.skills.includes('- modern-web-guidance:'));
+});
+
+test('compressed skills survive Pi buildSystemPrompt with appendSystemPrompt and contextFiles', { skip: !piSystemPrompt }, () => {
+  const rule = skill('alpha', '/r', 'Rule one\nRule two');
+  const opts = options({
+    cwd: '/tmp/project',
+    skills: [rule, skill('beta', '/r'), skill('gamma', '/r'), skill('delta', '/r')],
+    appendSystemPrompt: 'APPEND_KEEP',
+    contextFiles: [{ path: '/tmp/project/AGENTS.md', content: 'CONTEXT_KEEP' }],
+  });
+  assert.equal(compressSkillList(opts, undefined, new Set(['alpha'])), true);
+  const rendered = piSystemPrompt.buildSystemPrompt(opts);
+  const sections = piSystemPrompt.buildSystemPromptSections(opts);
+  assert.equal(sections.skills, `<skills>\n${opts.sections.skills}\n</skills>`);
+  assert.ok(rendered.includes(sections.skills));
+  assert.ok(rendered.includes('- alpha: Rule one\nRule two'));
+  assert.ok(rendered.includes('APPEND_KEEP'));
+  assert.ok(rendered.includes('CONTEXT_KEEP'));
+  assert.ok(!rendered.includes('<available_skills>'), 'Pi re-appended its verbose skills list');
+  assert.equal(rendered.match(/## Skills in/g)?.length, 1, 'the skills section was rolled back or duplicated');
 });
