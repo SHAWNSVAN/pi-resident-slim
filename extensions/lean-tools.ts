@@ -344,8 +344,11 @@ function stageWide(stage: string): boolean {
   // `rtk read <file> [--head-lines N]`; bare rtk read is a whole-file dump.
   const rtkRead = cmd.match(/^rtk\s+read\b(.*)$/);
   if (rtkRead) {
-    const headLines = (rtkRead[1] ?? "").match(/--head-lines[= ](\d+)/);
-    return headLines ? Number(headLines[1]) > WIDE_LINE_LIMIT : true;
+    const limits = [...(rtkRead[1] ?? "").matchAll(
+      /(?:--head-lines|--tail-lines|--max-lines|(?:^|\s)-m)(?:=|\s+)(\d+)/g,
+    )].map((match) => Number(match[1]));
+    // Any explicit line cap bounds the read; without one it is a whole-file dump.
+    return limits.length === 0 || Math.min(...limits) > WIDE_LINE_LIMIT;
   }
   const ht = headTailWide(cmd);
   if (ht !== null) return ht;
@@ -383,16 +386,38 @@ function stageWide(stage: string): boolean {
   return false;
 }
 
-// A cat of a provably small file cannot trip the stub: stat the targets
-// (honoring cd segments and ~) and exempt totals under the cap. This is
-// the common false wall: compound status commands ending in
-// `cat ~/.config/.../governance.json` got the whole command blocked.
+// A cat-like read of provably small files cannot trip the stub: stat the
+// targets (honoring cd segments and ~) and exempt totals under the output
+// cap. Exact/shrinking single-file prints get the full 4,096-byte budget;
+// transforming commands (nl, awk, grep, unquiet sed, cat -n, head -v) keep a
+// 3,500-byte margin for line-number/separator prefixes. Explicit path-like
+// missing targets produce only a short shell error, so they count as empty.
 const SMALL_CAT_BYTES = 3500;
+const SMALL_EXACT_BYTES = 4096;
+
+function exactSinglePrint(command: string, flags: string[]): boolean {
+  const has = (pattern: RegExp) => flags.some((flag) => pattern.test(flag));
+  return (
+    (command === "cat" && flags.length === 0) ||
+    (command === "tac" && flags.length === 0) ||
+    ((command === "head" || command === "tail") && !has(/^(?:-v|--verbose)$/)) ||
+    (command === "sed" && has(/^(?:-[A-Za-z]*n|--quiet|--silent)$/)) ||
+    (command === "rtk read" && !has(/^(?:-[A-Za-z]*n|--line-numbers)$/))
+  );
+}
+
+function pathLike(token: string): boolean {
+  return token.includes("/") || token === "." || token === ".." || /\.[A-Za-z0-9][A-Za-z0-9_-]*$/.test(token);
+}
+
 function catTargetsSmall(stage: string, cwd: string): boolean {
   const cmd = stripPrefix(stage);
-  const m = cmd.match(/^(?:cat|nl|tac|bat|sed|awk|grep|head|tail|rtk\s+read)\b(.*)$/);
+  const m = cmd.match(/^(cat|nl|tac|bat|sed|awk|grep|head|tail|rtk\s+read)\b(.*)$/);
   if (!m) return false;
-  const args = (m[1] ?? "").replace(/<<-?\s*\S+/g, "").split(/\s+/).filter(Boolean)
+  const command = m[1] ?? "";
+  const rawTokens = (m[2] ?? "").replace(/<<-?\s*\S+/g, "").split(/\s+/).filter(Boolean);
+  const flags = rawTokens.filter((a) => a.startsWith("-"));
+  const args = rawTokens
     .filter((a) => a !== "--" && !a.startsWith("-") && !/^\d*[<>]/.test(a) && !a.includes(">"));
   if (args.length === 0) return false;
   let total = 0;
@@ -404,10 +429,18 @@ function catTargetsSmall(stage: string, cwd: string): boolean {
       const st = statSync(isAbsolute(p) ? p : resolve(cwd, p));
       if (!st.isFile()) continue;
       total += st.size; files++;
-    } catch { continue; } // pattern or missing path: output bounded by real files only
-    if (total >= SMALL_CAT_BYTES) return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && pathLike(p)) {
+        files++;
+        continue;
+      }
+      continue; // pattern or unparsed script arg: output bounded by real files only
+    }
+    if (total > SMALL_EXACT_BYTES) return false;
   }
-  return files > 0;
+  if (files === 0) return false;
+  if (files === 1 && exactSinglePrint(command, flags)) return total <= SMALL_EXACT_BYTES;
+  return total < SMALL_CAT_BYTES;
 }
 
 export function wideOutputReason(command: unknown, cwd: string = process.cwd()): string | null {

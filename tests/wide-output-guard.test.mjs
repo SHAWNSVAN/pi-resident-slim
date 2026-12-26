@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
@@ -28,8 +29,22 @@ async function loadEntry() {
 }
 
 const { wideOutputReason } = await loadEntry();
-const blocked = (cmd) => assert.notEqual(wideOutputReason(cmd), null, cmd);
-const allowed = (cmd) => assert.equal(wideOutputReason(cmd), null, cmd);
+const fixture = mkdtempSync(join(tmpdir(), "wide-guard-fixture-"));
+for (const file of [
+  "ui/main.gd",
+  "game/session.gd",
+  "log.txt",
+  "a.gd",
+  "b.gd",
+  "cyber-yaoi-love/ui/main.gd",
+  "cyber-yaoi-love/project.godot",
+]) {
+  const target = join(fixture, file);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, "x\n".repeat(6000));
+}
+const blocked = (cmd) => assert.notEqual(wideOutputReason(cmd, fixture), null, cmd);
+const allowed = (cmd) => assert.equal(wideOutputReason(cmd, fixture), null, cmd);
 
 test('wide sed/awk ranges blocked, narrow allowed', () => {
   blocked("sed -n '1,200p' ui/main.gd");
@@ -104,6 +119,13 @@ test('rtk-rewritten reads are judged like cat/head', () => {
   blocked('rtk read ui/main.gd');
   blocked('rtk read ui/main.gd --head-lines 500');
   allowed('rtk read ui/main.gd --head-lines 20');
+  allowed('rtk read ui/main.gd --tail-lines 20');
+  allowed('rtk read ui/main.gd --tail-lines=20');
+  allowed('rtk read ui/main.gd --max-lines 40');
+  allowed('rtk read ui/main.gd -m 40');
+  blocked('rtk read ui/main.gd --tail-lines 500');
+  blocked('rtk read ui/main.gd --max-lines 500');
+  allowed('rtk read ui/main.gd --head-lines 20 --tail-lines 20');
   allowed('rtk git status');
   allowed('rtk grep battle_attack ui/main.gd');
 });
@@ -132,4 +154,34 @@ test("sed/grep/head on small files exempt, on large still blocked", async () => 
   assert.equal(wideOutputReason(`head -500 small.json`, dir), null);
   assert.notEqual(wideOutputReason(`sed -n '1,200p' big.txt`, dir), null);
   assert.notEqual(wideOutputReason(`head -500 big.txt`, dir), null);
+});
+
+test('explicit missing paths pass as short errors, globs stay blocked', async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "wide-guard3-"));
+  writeFileSync(join(dir, "big.txt"), "x".repeat(9000));
+  assert.equal(wideOutputReason("cat missing.txt", dir), null);
+  assert.equal(wideOutputReason("rtk read missing/dir/file.gd 2>/dev/null", dir), null);
+  assert.notEqual(wideOutputReason("cat big.txt missing.txt", dir), null);
+  assert.notEqual(wideOutputReason("sed -n '1,200p' *.txt", dir), null);
+});
+
+test('exact single-file prints allow 4,096 bytes; transforms keep 3,500', async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "wide-guard4-"));
+  writeFileSync(join(dir, "exact.txt"), "x".repeat(4096));
+  writeFileSync(join(dir, "over.txt"), "x".repeat(4097));
+  writeFileSync(join(dir, "mid.txt"), "x".repeat(3800));
+  assert.equal(wideOutputReason("cat exact.txt", dir), null);
+  assert.equal(wideOutputReason("sed -n '1,200p' exact.txt", dir), null);
+  assert.notEqual(wideOutputReason("cat over.txt", dir), null);
+  assert.notEqual(wideOutputReason("sed -n '1,200p' over.txt", dir), null);
+  assert.equal(wideOutputReason("cat mid.txt", dir), null);
+  assert.notEqual(wideOutputReason("cat -n mid.txt", dir), null);
+  assert.notEqual(wideOutputReason("nl -ba mid.txt", dir), null);
+  assert.notEqual(wideOutputReason("rtk read -n mid.txt", dir), null);
 });
