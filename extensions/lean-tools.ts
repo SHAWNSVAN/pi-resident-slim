@@ -26,11 +26,56 @@ const optionalTools = new Set([
   "ctx_purge", "ctx_insight",
 ]);
 
-const nativeDeferredDefinitions = [
-  createGrepToolDefinition,
-  createFindToolDefinition,
-  createLsToolDefinition,
-];
+const nativeDeferredTools = [
+  { name: "grep", create: createGrepToolDefinition },
+  { name: "find", create: createFindToolDefinition },
+  { name: "ls", create: createLsToolDefinition },
+] as const;
+
+export const CODEMODE_SCRIPT_TOOLS = nativeDeferredTools.map((tool) => tool.name);
+const scriptAllowedTools = new Set<string>(CODEMODE_SCRIPT_TOOLS);
+
+const PI_CODEMODE_DISCOVERY_PREFIX = "Before first use, `return await api(...)` shows APIs:";
+const CODEMODE_DISCOVERY_PREFIX =
+  "Call tools whose script name and signature you already have directly. " +
+  "Use `return await api(...)` to look up what you are missing:";
+
+export function reviseCodemodeGuidance(description: string): string {
+  if (!description.includes(PI_CODEMODE_DISCOVERY_PREFIX)) return description;
+  return description.replace(PI_CODEMODE_DISCOVERY_PREFIX, CODEMODE_DISCOVERY_PREFIX);
+}
+
+export function rewriteCodemodePayload(payload: unknown): unknown | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const record = payload as Record<string, unknown>;
+  if (!Array.isArray(record.tools)) return undefined;
+  let changed = false;
+  const tools = record.tools.map((entry) => {
+    if (!entry || typeof entry !== "object") return entry;
+    const tool = entry as Record<string, unknown>;
+    const fn = tool.function;
+    if (fn && typeof fn === "object") {
+      const call = fn as Record<string, unknown>;
+      if (call.name === "codemode" && typeof call.description === "string") {
+        const description = reviseCodemodeGuidance(call.description);
+        if (description !== call.description) {
+          changed = true;
+          return { ...tool, function: { ...call, description } };
+        }
+        return entry;
+      }
+    }
+    if (tool.name === "codemode" && typeof tool.description === "string") {
+      const description = reviseCodemodeGuidance(tool.description);
+      if (description !== tool.description) {
+        changed = true;
+        return { ...tool, description };
+      }
+    }
+    return entry;
+  });
+  return changed ? { ...record, tools } : undefined;
+}
 
 export const DEFAULT_FILTERED_SKILLS = ["modern-web-guidance", "chrome-extensions"] as const;
 const SKILL_FILTER_CONFIG_DIR = "pi-docs-slim";
@@ -912,11 +957,18 @@ export default function leanTools(pi: ExtensionAPI) {
     },
   });
   pi.on("session_start", (_event, ctx) => {
-    for (const create of nativeDeferredDefinitions) {
+    for (const { create } of nativeDeferredTools) {
       pi.registerTool?.({ ...create(ctx.cwd), exposure: "deferred" });
     }
   });
+  pi.on("before_provider_request", (event) => rewriteCodemodePayload(event.payload));
   pi.on("tool_call", (event, ctx) => {
+    if (event.parentToolCallId !== undefined && !scriptAllowedTools.has(event.toolName)) {
+      return {
+        block: true,
+        reason: `Codemode scripts may call only ${CODEMODE_SCRIPT_TOOLS.join(", ")}; ${event.toolName} is not allowed from a script.`,
+      };
+    }
     if (event.toolName !== "bash") return;
     const reason = wideOutputReason(event.input?.command, ctx?.cwd);
     if (reason) return { block: true, reason };
