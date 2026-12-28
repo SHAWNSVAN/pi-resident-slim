@@ -37,7 +37,7 @@ pi install git:github.com/SHAWNSVAN/pi-resident-slim
 
 ## 要求
 
-- Pi `>=0.87.1`（`@earendil-works/pi-coding-agent`）。本文描述的原生发现与 codemode 行为已按 Pi 1.12.0 验证。
+- Pi `>=1.12.0`（`@earendil-works/pi-coding-agent`）。本文描述的原生发现与 codemode 行为已按 Pi 1.12.0 验证。
 - Node.js `>=20.6.0`
 - 没有其他注册冲突 `/pi` 命令的插件
 
@@ -87,7 +87,7 @@ npm test
 npm run check
 ```
 
-该套件覆盖 integration gate、skill 列表压缩、宽输出守卫以及批量与结果上限行为。缺少全局 Pi `>=0.87.1` 或受支持的 `pi-context-view`（`0.6.0` 或 `0.8.x`–`0.10.x`）时，集成测试会跳过。
+该套件覆盖 integration gate、skill 列表压缩、宽输出守卫以及批量与结果上限行为。缺少全局 Pi `>=1.12.0` 或受支持的 `pi-context-view`（`0.6.0` 或 `0.8.x`–`0.10.x`）时，集成测试会跳过。
 
 对真实 Pi 二进制运行端到端检查：
 

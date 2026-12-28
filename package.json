@@ -1,7 +1,7 @@
 {
   "name": "@shawn-svan/pi-resident-slim",
-  "version": "0.1.8",
-  "description": "Keep Pi's built-in documentation guidance out of the system prompt unless you ask for it with /pi. Fork of pi-slim, updated for Pi 0.87.1+ (tested through 1.5).",
+  "version": "0.2.0",
+  "description": "Keep Pi's built-in documentation guidance out of the system prompt unless you ask for it with /pi. Fork of pi-slim, updated for Pi 1.12.0+ (tested through 1.12.0).",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -42,7 +42,7 @@
     "check": "npm test"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.87.1"
+    "@earendil-works/pi-coding-agent": ">=1.12.0"
   },
   "engines": {
     "node": ">=20.6.0"

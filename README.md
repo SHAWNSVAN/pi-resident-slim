@@ -37,7 +37,7 @@ Use one source only, and do not keep another plugin that registers the `/pi` com
 
 ## Requirements
 
-- Pi `>=0.87.1` (`@earendil-works/pi-coding-agent`). The native discovery and codemode behavior described here was verified on Pi 1.12.0.
+- Pi `>=1.12.0` (`@earendil-works/pi-coding-agent`). The native discovery and codemode behavior described here was verified on Pi 1.12.0.
 - Node.js `>=20.6.0`
 - No other plugin registering a conflicting `/pi` command
 
@@ -87,7 +87,7 @@ npm test
 npm run check
 ```
 
-The suite covers the integration gate, skill-list compression, wide-output guard, and batch/result-cap behavior. Integration coverage skips when a global Pi `>=0.87.1` or a supported `pi-context-view` (`0.6.0` or `0.8.x`–`0.10.x`) is unavailable.
+The suite covers the integration gate, skill-list compression, wide-output guard, and batch/result-cap behavior. Integration coverage skips when a global Pi `>=1.12.0` or a supported `pi-context-view` (`0.6.0` or `0.8.x`–`0.10.x`) is unavailable.
 
 Run the real-host end-to-end check against a Pi binary:
 
