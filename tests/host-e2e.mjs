@@ -70,7 +70,7 @@ async function run(force) {
       const r = await response;
       assert.notEqual(r.success, false, `prompt failed: ${JSON.stringify(r)}`);
       await settled;
-      sent.push({ message, requests: requests.slice(before).map(q => JSON.stringify(q.messages)) });
+      sent.push({ message, requests: requests.slice(before).map(q => q.messages) });
     }
   } finally {
     child.kill();
@@ -79,10 +79,21 @@ async function run(force) {
     rmSync(cwd, { recursive: true, force: true });
   }
   const label = force ? 'forced prompt' : 'plain';
+  const userText = message => typeof message.content === 'string' ? message.content
+    : (message.content ?? []).map(part => part.type === 'text' ? part.text : '').join('\n');
   for (const { message, requests: reqs } of sent) {
     assert.equal(reqs.length, 1, `${label}: ${message} sent ${reqs.length} requests`);
-    const text = reqs[0];
-    assert.equal(text.includes(DOCS_HEADER), message.startsWith('/pi '), `${label}: docs ${message.startsWith('/pi ') ? 'missing from' : 'leaked into'} "${message}"`);
+    const messages = reqs[0];
+    const text = JSON.stringify(messages);
+    const systemText = messages.filter(m => m.role === 'system').map(userText).join('\n');
+    assert.ok(!systemText.includes(DOCS_HEADER), `${label}: docs leaked into system prompt for "${message}"`);
+    if (message.startsWith('/pi ')) {
+      assert.ok(messages.some(m => m.role === 'user' && userText(m).includes('<pi_docs>') && userText(m).includes(DOCS_HEADER)),
+        `${label}: /pi guidance missing from "${message}"`);
+    } else {
+      const lastUser = [...messages].reverse().find(m => m.role === 'user');
+      assert.ok(!userText(lastUser).includes('<pi_docs>'), `${label}: docs leaked into "${message}"`);
+    }
     assert.ok(!text.includes('pi-slim:'), `${label}: internal marker leaked into "${message}"`);
     if (force) assert.ok(text.includes('FORCED_TAIL'), `${label}: forced prompt lost in "${message}"`);
   }

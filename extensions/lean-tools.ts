@@ -1,4 +1,10 @@
-import type { BuildSystemPromptOptions, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  type BuildSystemPromptOptions,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -13,13 +19,18 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 const optionalTools = new Set([
   "mcp",
   // Low-frequency / bash-covered: web_access facade (~153 tok resident,
-  // rarely used) and builtin grep/find/ls (exploration runs through bash;
-  // measured grep tool 22 calls / 30d vs 759 bash grep / 14d).
-  "web_access", "grep", "find", "ls",
+  // rarely used). grep/find/ls are deferred in Pi's native tool_search.
+  "web_access",
   "ctx_batch", "ctx_batch_execute", "ctx_execute_file", "ctx_fetch_and_index",
   "ctx_index", "ctx_resume", "ctx_stats", "ctx_doctor", "ctx_upgrade",
   "ctx_purge", "ctx_insight",
 ]);
+
+const nativeDeferredDefinitions = [
+  createGrepToolDefinition,
+  createFindToolDefinition,
+  createLsToolDefinition,
+];
 
 export const DEFAULT_FILTERED_SKILLS = ["modern-web-guidance", "chrome-extensions"] as const;
 const SKILL_FILTER_CONFIG_DIR = "pi-docs-slim";
@@ -869,7 +880,7 @@ export default function leanTools(pi: ExtensionAPI) {
     label: "load_tools",
     description:
       "Load deferred optional tools by name or keyword: mcp, web_access, " +
-      "grep, find, ls, ctx_batch, " +
+      "ctx_batch, " +
       "ctx_batch_execute, ctx_execute_file, ctx_fetch_and_index, ctx_index, " +
       "ctx_resume, ctx_stats, ctx_doctor, ctx_upgrade, ctx_purge, ctx_insight. " +
       "Call only when one of these is actually needed; loaded tools stay " +
@@ -899,6 +910,11 @@ export default function leanTools(pi: ExtensionAPI) {
         : `Loaded: ${matches.join(", ")}. Call them directly now.`;
       return { content: [{ type: "text", text }], details: { loaded: matches } };
     },
+  });
+  pi.on("session_start", (_event, ctx) => {
+    for (const create of nativeDeferredDefinitions) {
+      pi.registerTool?.({ ...create(ctx.cwd), exposure: "deferred" });
+    }
   });
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName !== "bash") return;
