@@ -180,6 +180,8 @@ return out;`;
   assert.ok(names.includes('codemode') && names.includes('tool_search'), 'codemode and tool_search declared');
   assert.ok(!names.includes('grep') && !names.includes('find') && !names.includes('ls'), 'three deferred before activation');
   const desc = (first.tools ?? []).find(tool => (tool.function?.name ?? tool.name) === 'codemode').function.description;
+  assert.match(desc, /Scripts may call only `grep`, `find`, and `ls`/, 'outbound guidance states script tool allowlist');
+  assert.match(desc, /call `read`, `bash`, and other normal tools outside the script/, 'outbound guidance directs normal tools outside scripts');
   assert.match(desc, /already have directly/, 'outbound guidance allows direct known signatures');
   assert.match(desc, /look up what you are missing/, 'outbound guidance keeps api discovery');
   assert.ok(!JSON.stringify(first).includes('Before first use'), 'no before-first-use wording reaches provider');

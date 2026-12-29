@@ -37,6 +37,7 @@ const scriptAllowedTools = new Set<string>(CODEMODE_SCRIPT_TOOLS);
 
 const PI_CODEMODE_DISCOVERY_PREFIX = "Before first use, `return await api(...)` shows APIs:";
 const CODEMODE_DISCOVERY_PREFIX =
+  "Scripts may call only `grep`, `find`, and `ls`; call `read`, `bash`, and other normal tools outside the script. " +
   "Call tools whose script name and signature you already have directly. " +
   "Use `return await api(...)` to look up what you are missing:";
 
