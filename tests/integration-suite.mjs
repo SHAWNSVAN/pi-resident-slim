@@ -22,8 +22,6 @@ function skipSuite(reason) {
 }
 if (!existsSync(join(root, 'package.json'))) skipSuite(`Pi not found at ${root}`);
 const req = createRequire(join(root, 'package.json'));
-const [major, minor] = req('./package.json').version.split('.').map(Number);
-if (!(major > 0 || minor >= 87)) skipSuite('This integration suite needs Pi 0.87.1 or newer');
 const { createJiti } = req('jiti');
 // Pi's own packages sit under pi-coding-agent/node_modules (npm -g) or beside it (hoisted installs such as Pi's releases).
 const dep = (name) => [join(root, 'node_modules', name), join(root, '../..', name)].find((dir) => existsSync(join(dir, 'package.json')));
@@ -36,7 +34,7 @@ const jiti = createJiti(import.meta.url, { moduleCache: false, fsCache: false, a
 } });
 const core = await import(pathToFileURL(join(root, 'dist/index.js')));
 const ai = await import(pathToFileURL(piAi));
-const slim = await jiti.import(process.env.PI_SLIM_ENTRY || resolve(here, '../extensions/remove-pi-docs.ts'), { default: true });
+const slim = await jiti.import(resolve(here, '../extensions/remove-pi-docs.ts'), { default: true });
 const viewDir = process.env.PI_CONTEXT_VIEW_DIR || join(homedir(), '.pi/agent/npm/node_modules/pi-context-view');
 if (!existsSync(join(viewDir, 'package.json'))) skipSuite(`pi-context-view not found at ${viewDir}`);
 const viewVersion = createRequire(join(viewDir, 'package.json'))('./package.json').version;

@@ -126,7 +126,7 @@ export function stripPiDocs(text: string, removed?: string[]): string {
 }
 
 /** The omission marker, bare or wrapped exactly as Pi renders a custom docs section. */
-export function isOmitMarkerSection(value: string): boolean {
+function isOmitMarkerSection(value: string): boolean {
 	const text = value.trim();
 	if (text === OMIT_DOCS) return true;
 	const match = /^<docs>\r?\n([\s\S]*?)\r?\n<\/docs>$/.exec(text);

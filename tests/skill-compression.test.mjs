@@ -25,7 +25,7 @@ async function loadEntry() {
     return createJiti(import.meta.url, { moduleCache: false, fsCache: false }).import(entry);
   }
 }
-const { compressSkillList, formatSkillsCompressed, formatSkillsVerbose, loadSkillConfig, loadSkillFilter, DEFAULT_FILTERED_SKILLS, default: leanTools } = await loadEntry();
+const { compressSkillList, formatSkillsCompressed, formatSkillsVerbose, loadSkillConfig, DEFAULT_FILTERED_SKILLS, default: leanTools } = await loadEntry();
 
 async function loadBuildSystemPrompt() {
   try {
@@ -244,14 +244,14 @@ test('handler: Godot filtering runs before compression, optional tools trimmed o
 test('skill filter config: absent or invalid falls back to defaults', () => {
   withAgentDir((agentDir) => {
     const expected = [...DEFAULT_FILTERED_SKILLS].sort();
-    assert.deepEqual([...loadSkillFilter()].sort(), expected);
+    assert.deepEqual([...loadSkillConfig().filteredSkills].sort(), expected);
     for (const bad of [
       '{', 'null', '[]', '["modern-web-guidance"]',
       '{"filteredSkills":"modern-web-guidance"}', '{"filteredSkills":[1]}',
       '{"filteredSkills":[""]}', '{"filteredSkills":["  "]}',
     ]) {
       writeSkillConfig(agentDir, bad);
-      assert.deepEqual([...loadSkillFilter()].sort(), expected, bad);
+      assert.deepEqual([...loadSkillConfig().filteredSkills].sort(), expected, bad);
     }
   });
 });
@@ -259,9 +259,9 @@ test('skill filter config: absent or invalid falls back to defaults', () => {
 test('skill filter config: valid file overrides defaults, empty array disables', () => {
   withAgentDir((agentDir) => {
     writeSkillConfig(agentDir, { filteredSkills: [' custom-skill ', 'modern-web-guidance'] });
-    assert.deepEqual([...loadSkillFilter()], ['custom-skill', 'modern-web-guidance']);
+    assert.deepEqual([...loadSkillConfig().filteredSkills], ['custom-skill', 'modern-web-guidance']);
     writeSkillConfig(agentDir, { filteredSkills: [] });
-    assert.equal(loadSkillFilter().size, 0);
+    assert.equal(loadSkillConfig().filteredSkills.size, 0);
   });
 });
 

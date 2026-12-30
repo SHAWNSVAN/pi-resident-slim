@@ -31,9 +31,6 @@ function missingPrerequisite() {
   }
   if (!existsSync(join(root, 'package.json'))) return `Pi not found at ${root}`;
   const req = createRequire(join(root, 'package.json'));
-  const version = req('./package.json').version ?? '';
-  const [major, minor] = version.split('.').map(Number);
-  if (!(major > 0 || minor >= 87)) return `this suite needs Pi 0.87.1 or newer, found ${version || 'unknown'}`;
   if (!existsSync(join(root, 'dist/index.js'))) return `Pi dist not found at ${join(root, 'dist/index.js')}`;
   try {
     req.resolve('jiti');

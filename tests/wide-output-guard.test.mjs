@@ -131,9 +131,6 @@ test('rtk-rewritten reads are judged like cat/head', () => {
 });
 
 test("small-file cat in compound command is exempt, large still blocked", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
   const dir = mkdtempSync(join(tmpdir(), "wide-guard-"));
   writeFileSync(join(dir, "governance.json"), '{"a":1}\n');
   writeFileSync(join(dir, "big.txt"), "x".repeat(9000));
@@ -143,9 +140,6 @@ test("small-file cat in compound command is exempt, large still blocked", async 
 });
 
 test("sed/grep/head on small files exempt, on large still blocked", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
   const dir = mkdtempSync(join(tmpdir(), "wide-guard2-"));
   writeFileSync(join(dir, "small.json"), '{"a":1}\n'.repeat(20));
   writeFileSync(join(dir, "big.txt"), "x\n".repeat(6000));
@@ -157,9 +151,6 @@ test("sed/grep/head on small files exempt, on large still blocked", async () => 
 });
 
 test('explicit missing paths pass as short errors, globs stay blocked', async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
   const dir = mkdtempSync(join(tmpdir(), "wide-guard3-"));
   writeFileSync(join(dir, "big.txt"), "x".repeat(9000));
   assert.equal(wideOutputReason("cat missing.txt", dir), null);
@@ -169,9 +160,6 @@ test('explicit missing paths pass as short errors, globs stay blocked', async ()
 });
 
 test('exact single-file prints allow 4,096 bytes; transforms keep 3,500', async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
   const dir = mkdtempSync(join(tmpdir(), "wide-guard4-"));
   writeFileSync(join(dir, "exact.txt"), "x".repeat(4096));
   writeFileSync(join(dir, "over.txt"), "x".repeat(4097));

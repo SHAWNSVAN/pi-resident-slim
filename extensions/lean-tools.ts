@@ -82,7 +82,7 @@ export const DEFAULT_FILTERED_SKILLS = ["modern-web-guidance", "chrome-extension
 const SKILL_FILTER_CONFIG_DIR = "pi-docs-slim";
 const SKILL_FILTER_CONFIG_FILE = "config.json";
 
-export interface SkillConfig {
+interface SkillConfig {
   filteredSkills: Set<string>;
   alwaysSkills: Set<string>;
 }
@@ -117,10 +117,6 @@ export function loadSkillConfig(): SkillConfig {
   } catch {
     return fallback;
   }
-}
-
-export function loadSkillFilter(): Set<string> {
-  return loadSkillConfig().filteredSkills;
 }
 
 function isGodotProject(directory: string): boolean {
@@ -592,7 +588,7 @@ const ANSI_SEQUENCE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z
 const GREP_MATCH_ROW = /^(.+?):(\d+): ?(.*)$/;
 const GREP_CONTEXT_ROW = /^(.+?)-(\d+)- ?(.*)$/;
 
-export function formatGrepMatch(path: string, line: number | string, text: string): string {
+function formatGrepMatch(path: string, line: number | string, text: string): string {
   return `${path}:${line}: ${text}`;
 }
 

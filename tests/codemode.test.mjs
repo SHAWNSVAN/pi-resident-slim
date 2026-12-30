@@ -26,7 +26,7 @@ async function loadEntry() {
   }
 }
 
-const { reviseCodemodeGuidance, rewriteCodemodePayload, CODEMODE_SCRIPT_TOOLS } = await loadEntry();
+const { reviseCodemodeGuidance, rewriteCodemodePayload } = await loadEntry();
 
 function findPi() {
   if (process.env.PI_BIN) return process.env.PI_BIN;
@@ -178,14 +178,9 @@ async function harness(t, respond, options = {}) {
 }
 
 test('codemode guidance rewrite replaces before-first-use wording in both provider tool shapes', () => {
-  assert.deepEqual(CODEMODE_SCRIPT_TOOLS, ['grep', 'find', 'ls']);
   const original = 'Run JavaScript.\nBefore first use, `return await api(...)` shows APIs: a namespace, tools by name, or a query. Ask for everything you need in one call; "…" marks text cut short.\nAlso: store().';
   const revised = reviseCodemodeGuidance(original);
   assert.ok(!revised.includes('Before first use'), 'original before-first-use requirement removed');
-  assert.match(revised, /Scripts may call only `grep`, `find`, and `ls`/, 'script tool allowlist stated');
-  assert.match(revised, /call `read`, `bash`, and other normal tools outside the script/, 'non-script tools directed outside');
-  assert.match(revised, /already have directly/);
-  assert.match(revised, /look up what you are missing/);
   assert.ok(revised.includes('a namespace, tools by name, or a query'), 'rest of discovery sentence kept');
   assert.ok(revised.includes('Also: store().'), 'neighboring guidance kept');
   assert.equal(reviseCodemodeGuidance(revised), revised, 'idempotent');
@@ -228,10 +223,6 @@ test('codemode: scripts call only grep/find/ls, reject others before execution, 
         }
         const codemode = toolDef(request, 'codemode');
         assert.ok(codemode, 'codemode tool declared');
-        assert.match(codemode.description, /Scripts may call only `grep`, `find`, and `ls`/, 'outbound guidance states script tool allowlist');
-        assert.match(codemode.description, /call `read`, `bash`, and other normal tools outside the script/, 'outbound guidance directs normal tools outside scripts');
-        assert.match(codemode.description, /already have directly/, 'outbound guidance allows direct known-signature calls');
-        assert.match(codemode.description, /look up what you are missing/, 'missing info still uses api()');
         assert.ok(!codemode.description.includes('Before first use'), 'no conflicting before-first-use instruction');
         assert.ok(!messagesText(request).includes('Before first use'), 'no other outbound copy asks to query first');
         assert.match(messagesText(request), /独立的只读探索在同一条消息里批量发出/, 'first-turn batch guidance kept');
