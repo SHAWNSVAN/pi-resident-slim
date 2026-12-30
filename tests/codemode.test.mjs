@@ -182,6 +182,7 @@ test('codemode guidance rewrite replaces before-first-use wording in both provid
   const revised = reviseCodemodeGuidance(original);
   assert.ok(!revised.includes('Before first use'), 'original before-first-use requirement removed');
   assert.ok(revised.includes('a namespace, tools by name, or a query'), 'rest of discovery sentence kept');
+  assert.ok(revised.includes('use `ctx_execute` for shell batches'), 'codemode vs ctx_execute split');
   assert.ok(revised.includes('Also: store().'), 'neighboring guidance kept');
   assert.equal(reviseCodemodeGuidance(revised), revised, 'idempotent');
   const other = 'Read file.';
