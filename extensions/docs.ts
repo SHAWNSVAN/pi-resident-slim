@@ -52,33 +52,15 @@ export function learnNativeDocs(options: PromptOptions, render: () => unknown): 
 		const body = normalize(block.slice("<docs>\n".length, -"\n</docs>".length));
 		if (body && !body.includes("\n</docs>")) nativeDocs.add(body);
 	} catch {
-		// Hosts without a live prompt getter, locked options, or throwing renders keep the frozen legacy rule.
+		// Hosts without a live prompt getter, locked options, or throwing renders learn nothing.
 	} finally {
 		keys.forEach((key, i) => saved[i] ? Object.defineProperty(options, key, saved[i]) : Reflect.deleteProperty(options, key));
 	}
 }
 
-/** Pi's own guidance as this host renders it (or the frozen pre-1.5 wording), not project-owned <docs>. */
+/** Pi's own guidance as this host renders it, not project-owned <docs>. */
 export function isBuiltinDocs(body: string): boolean {
-	if (nativeDocs.size > 0 && nativeDocs.has(normalize(body))) return true;
-	return body.includes(LEGACY_HEADER) && isLegacyDocs(body);
-}
-
-// Frozen: the 8-line guidance of Pi 0.87-1.4, kept for old session history and hosts where learning
-// fails. Do not extend it for new wording; learnNativeDocs covers current hosts.
-const LEGACY_HEADER = "Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):";
-function isLegacyDocs(body: string): boolean {
-	const lines = body.trim().split(/\r?\n/);
-	return lines.length === 8 && lines[0] === LEGACY_HEADER
-		&& lines[1].startsWith("- Main documentation: ")
-		&& lines[2].startsWith("- Additional docs: ")
-		&& lines[3].startsWith("- Examples: ") && lines[3].endsWith(" (extensions, custom tools, SDK)")
-		&& lines[4] === "- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory"
-		&& lines[5].startsWith("- When asked about: extensions (docs/extensions.md, examples/extensions/), ")
-		// Pi 1.0 appended MCP/codemode topics; tolerate future additions to this list.
-		&& lines[5].includes("environment variables (docs/environment-variables.md)")
-		&& lines[6] === "- When working on pi topics, read the docs and examples, and follow .md cross-references before implementing"
-		&& lines[7] === "- Always read pi .md files completely and follow links to related docs (e.g., tui.md for TUI API details)";
+	return nativeDocs.has(normalize(body));
 }
 
 /**
@@ -86,8 +68,8 @@ function isLegacyDocs(body: string): boolean {
  * `removed` collects the guidance that was stripped (not omission markers), in order.
  */
 export function stripPiDocs(text: string, removed?: string[]): string {
-	if (!text.includes("<docs>") && !text.includes("Pi documentation (read only")) return text;
-	const pattern = /^<([a-z][a-z0-9_-]*)(?:[ \t]+[^>\r\n]*)?>\r?\n|^ {0,3}(`{3,}|~{3,})([^\r\n]*)|^Pi documentation \(read only[^\r\n]*/gm;
+	if (!text.includes("<docs>")) return text;
+	const pattern = /^<([a-z][a-z0-9_-]*)(?:[ \t]+[^>\r\n]*)?>\r?\n|^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm;
 	let fence: string | undefined;
 	for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 		const marker = match[2];
@@ -97,26 +79,16 @@ export function stripPiDocs(text: string, removed?: string[]): string {
 			continue;
 		}
 		if (fence !== undefined) continue;
-		let end: number;
-		if (match[1]) {
-			const closing = new RegExp(`\\r?\\n</${match[1]}>(?=\\r?\\n|$)`, "g");
-			closing.lastIndex = pattern.lastIndex;
-			const close = closing.exec(text);
-			if (!close) continue;
-			end = closing.lastIndex;
-			const body = text.slice(pattern.lastIndex, close.index);
-			pattern.lastIndex = end;
-			if (!/^<docs>\r?\n$/.test(match[0]) || (body.trim() !== OMIT_DOCS && !isBuiltinDocs(body))) continue;
-			if (body.trim() !== OMIT_DOCS) removed?.push(body.trim());
-		} else {
-			// Legacy/extension-produced unwrapped guidance: only the frozen eight-line wording, never a
-			// looser line count, which would swallow the project instructions that follow.
-			const block = text.slice(match.index).match(/^(?:[^\r\n]*\r?\n){7}[^\r\n]*/)?.[0];
-			if (!block || !isLegacyDocs(block)) continue;
-			removed?.push(block.trim());
-			end = match.index + block.length;
-			pattern.lastIndex = end;
-		}
+		if (!match[1]) continue;
+		const closing = new RegExp(`\\r?\\n</${match[1]}>(?=\\r?\\n|$)`, "g");
+		closing.lastIndex = pattern.lastIndex;
+		const close = closing.exec(text);
+		if (!close) continue;
+		const end = closing.lastIndex;
+		const body = text.slice(pattern.lastIndex, close.index);
+		pattern.lastIndex = end;
+		if (!/^<docs>\r?\n$/.test(match[0]) || (body.trim() !== OMIT_DOCS && !isBuiltinDocs(body))) continue;
+		if (body.trim() !== OMIT_DOCS) removed?.push(body.trim());
 		const before = text.slice(0, match.index).replace(/(?:\r?\n){2}$/, "");
 		const after = text.slice(end);
 		text = before + (before ? after : after.replace(/^(?:\r?\n){1,2}/, ""));

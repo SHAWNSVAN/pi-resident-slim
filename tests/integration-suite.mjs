@@ -386,17 +386,13 @@ test('ordinary requests reuse one system message instead of appending a patch pe
 const docsModule = () => jiti.import(resolve(here, '../extensions/docs.ts'));
 const { cleanRequestMessages, cleanSystemMessage, extractBuiltinDocs, hasDocsGuidance, injectDocsIntoUserMessage, learnNativeDocs, OMIT_DOCS, renderDocsBlock, stripPiDocs } = await docsModule();
 const nativeBody = nativeDocs.slice('<docs>\n'.length, -'\n</docs>'.length);
-// Pi 0.87-1.4 wording, recognized without learning; Pi 1.5 and other builds (Pi-Bolt) reword it.
-const legacyWording = nativeBody.startsWith('Pi documentation (read only when the user asks about pi itself,');
-// Unwrapped guidance only comes from pre-section prompts, so only the frozen legacy wording has it.
-const bareDocs = legacyWording ? nativeBody : nativeDocs;
 // The parser tests below use what this host renders, learned exactly as the extension learns it.
 const hostOptions = { cwd: here };
 learnNativeDocs(hostOptions, () => buildSystemPrompt(hostOptions));
 
 test('learning: the host rendering is learned exactly, and options are restored', async () => {
   const fresh = await docsModule();
-  assert.equal(fresh.isBuiltinDocs(nativeBody), legacyWording, 'only the frozen legacy wording is known before learning');
+  assert.equal(fresh.isBuiltinDocs(nativeBody), false, 'nothing is known before learning');
   const sections = { docs: 'PROJECT_DOCS', later: 'LATER' };
   const options = { cwd: here, customPrompt: 'CUSTOM\n<docs>\nCUSTOM_DOCS\n</docs>', forceSystemPrompt: 'FORCED\n<docs>\nFORCED_DOCS\n</docs>', sections };
   const before = structuredClone(options);
@@ -468,14 +464,14 @@ test('learning: failed probes are not cached as success', async () => {
   assert.equal(calls, 7, 'once learned, the probe is skipped');
 });
 
-test('parser: unwrapped guidance is the frozen legacy wording only and never swallows what follows', () => {
+test('parser: unwrapped guidance is not stripped and never swallows what follows', () => {
   // Issue #6 suggested accepting 1-9 unwrapped lines; that would also remove the project rule.
   const shorter = nativeBody.split('\n').slice(0, -1).join('\n');
-  for (const text of [`${shorter}\n\nKEEP_PROJECT_RULE`, ...(legacyWording ? [] : [`${nativeBody}\n\nKEEP_PROJECT_RULE`])]) assert.equal(stripPiDocs(text), text);
+  for (const text of [`${shorter}\n\nKEEP_PROJECT_RULE`, `${nativeBody}\n\nKEEP_PROJECT_RULE`]) assert.equal(stripPiDocs(text), text);
 });
 
 test('parser: complete native blocks, CRLF, repeated blocks, and omission markers', () => {
-  for (const docs of [nativeDocs, bareDocs, nativeDocs.replaceAll('\n', '\r\n'), `<docs>\n${OMIT_DOCS}\n</docs>`]) {
+  for (const docs of [nativeDocs, nativeDocs.replaceAll('\n', '\r\n'), `<docs>\n${OMIT_DOCS}\n</docs>`]) {
     assert.equal(stripPiDocs(docs), '');
     assert.equal(stripPiDocs(`BEFORE\n\n${docs}\n\nAFTER`), 'BEFORE\n\nAFTER');
     assert.equal(stripPiDocs(`${docs}\n\n${docs}\n\nAFTER`), 'AFTER');
@@ -663,7 +659,7 @@ test('extractBuiltinDocs reads Pi\'s own section, never a custom or quoted copy'
   assert.equal(extractBuiltinDocs('```xml\n' + nativeDocs + '\n```'), undefined);
   assert.equal(extractBuiltinDocs(renderDocsBlock(nativeBody)), undefined);
   // Same rules as stripPiDocs: bare guidance counts, copies nested in a block or in any fence don't.
-  assert.equal(extractBuiltinDocs(`FORCED\n\n${bareDocs}\n\nTAIL`), nativeBody);
+  assert.equal(extractBuiltinDocs(`FORCED\n\n${nativeDocs}\n\nTAIL`), nativeBody);
   assert.equal(extractBuiltinDocs('~~~\n' + nativeDocs + '\n~~~'), undefined);
   assert.equal(extractBuiltinDocs(`<example>\n${nativeDocs}\n</example>`), undefined);
 });
@@ -714,8 +710,8 @@ test('/pi stays anchored under a prepending user-message transform with a steeri
   samePrompt(f.requests, '/pi with prepend transform and steering');
 }));
 
-test('/pi still gets the guidance when an earlier extension forced a prompt with bare guidance', () => using({ before: [pi => {
-  pi.on('before_agent_start', () => ({ systemPrompt: `FORCED_KEEP\n\n${bareDocs}` }));
+test('/pi still gets the guidance when an earlier extension forced a prompt with docs guidance', () => using({ before: [pi => {
+  pi.on('before_agent_start', () => ({ systemPrompt: `FORCED_KEEP\n\n${nativeDocs}` }));
 }] }, async f => {
   await f.command('/pi explain extensions');
   piDocs(f.requests[0]);

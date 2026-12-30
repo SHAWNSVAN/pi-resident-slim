@@ -32,7 +32,7 @@ const nativeDeferredTools = [
   { name: "ls", create: createLsToolDefinition },
 ] as const;
 
-export const CODEMODE_SCRIPT_TOOLS = nativeDeferredTools.map((tool) => tool.name);
+const CODEMODE_SCRIPT_TOOLS = nativeDeferredTools.map((tool) => tool.name);
 const scriptAllowedTools = new Set<string>(CODEMODE_SCRIPT_TOOLS);
 
 const PI_CODEMODE_DISCOVERY_PREFIX = "Before first use, `return await api(...)` shows APIs:";
@@ -145,8 +145,8 @@ type SkillFileReadTool = "read" | "bash" | "indirect";
 const SKILL_COMPRESSION_MIN_COUNT = 4;
 
 function skillFileReadTool(options: BuildSystemPromptOptions): SkillFileReadTool | undefined {
-  const selected = options.selectedTools ?? ["read", "bash", "edit", "write"];
-  const hidden = options.hiddenTools ?? [];
+  const selected = options.selectedTools;
+  const hidden = options.hiddenTools;
   const declared = selected.filter((name) => !hidden.includes(name));
   const readers = ["read", "bash"] as const;
   // A hidden reader is still reachable through another tool, so skills stay
@@ -281,7 +281,7 @@ export function compressSkillList(
   if (!sections || typeof sections !== "object") return false;
   // Someone else already owns the skills section; do not clobber it.
   if ("skills" in sections) return false;
-  const visible = (options.skills ?? []).filter((skill) => !skill.disableModelInvocation);
+  const visible = options.skills.filter((skill) => !skill.disableModelInvocation);
   if (visible.length < SKILL_COMPRESSION_MIN_COUNT) return false;
   // Without a reader Pi renders no skill list; writing the section would add one.
   const readTool = skillFileReadTool(options);
@@ -554,7 +554,7 @@ export function injectBatchGuidance(options: BuildSystemPromptOptions): boolean 
   const sections = options.sections;
   if (!sections || typeof sections !== "object") return false;
   if ("tool_batching" in sections) return false;
-  const selected = options.selectedTools ?? ["read", "bash", "edit", "write"];
+  const selected = options.selectedTools;
   if (!selected.includes("bash") && !selected.includes("read")) return false;
   sections.tool_batching = BATCH_GUIDANCE;
   return true;
@@ -680,38 +680,14 @@ function parseGrepRows(text: string): { rows: GrepRow[]; extras: string[] } | nu
     if (line.trim().startsWith("[") && line.trim().endsWith("]")) extras.push(line);
   }
   if (rows.length > 0) return { rows, extras };
-
-  // Grouped search output (ffgrep/ripgrep style): a path header followed by
-  // indented `line: text` matches and `line- text` context rows.
-  let currentPath: string | undefined;
-  for (const line of lines) {
-    if (line.length === 0) continue;
-    const trimmed = line.trim();
-    const match = /^\s*(\d+): ?(.*)$/.exec(line);
-    if (match && currentPath !== undefined) {
-      rows.push({
-        path: currentPath,
-        formatted: formatGrepMatch(currentPath, match[1] ?? "", match[2] ?? ""),
-      });
-      continue;
-    }
-    if (/^\s*\d+- ?/.test(line)) continue;
-    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-      extras.push(line);
-      continue;
-    }
-    if (/^\s/.test(line)) continue;
-    currentPath = line;
-  }
-  return rows.length > 0 ? { rows, extras } : null;
+  return null;
 }
 
 function hasGrepTruncationMarker(text: string): boolean {
-  if (/Continue with cursor/i.test(text)) return true;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line.startsWith("[") || !line.endsWith("]")) continue;
-    if (/limit reached|lines? truncated|Continue with cursor/i.test(line)) return true;
+    if (/limit reached|lines? truncated/i.test(line)) return true;
   }
   return false;
 }
@@ -791,7 +767,7 @@ export function capWideResult(
   isError = false,
   truncated = false,
 ): string | null {
-  if (toolName === "grep" || toolName === "ffgrep") {
+  if (toolName === "grep") {
     return capGrepResult(toolName, text, truncated);
   }
   if (toolName !== "read") return null;
@@ -917,7 +893,7 @@ export default function leanTools(pi: ExtensionAPI) {
   // optional set. Loading is additive and one-way for the session (Pi
   // records added tools on this result; native defer_loading where the
   // provider supports it, plain active-list otherwise).
-  pi.registerTool?.({
+  pi.registerTool({
     name: "load_tools",
     label: "load_tools",
     description:
@@ -937,9 +913,7 @@ export default function leanTools(pi: ExtensionAPI) {
     async execute(_toolCallId, params) {
       const query = String(params?.query ?? "").trim().toLowerCase();
       const active = pi.getActiveTools();
-      const available = (pi.getAllTools?.() ?? []).map((tool) =>
-        typeof tool === "string" ? tool : tool.name,
-      );
+      const available = pi.getAllTools().map((tool) => tool.name);
       // Empty query must match nothing: "".includes-style substring matching
       // would otherwise load the whole deferred set in one call.
       const matches = query === "" ? [] : [...optionalTools].filter(
@@ -955,7 +929,7 @@ export default function leanTools(pi: ExtensionAPI) {
   });
   pi.on("session_start", (_event, ctx) => {
     for (const { create } of nativeDeferredTools) {
-      pi.registerTool?.({ ...create(ctx.cwd), exposure: "deferred" });
+      pi.registerTool({ ...create(ctx.cwd), exposure: "deferred" });
     }
   });
   pi.on("before_provider_request", (event) => rewriteCodemodePayload(event.payload));
@@ -972,7 +946,7 @@ export default function leanTools(pi: ExtensionAPI) {
   });
   pi.on("tool_result", (event) => {
     const normalize = event.toolName === "bash" || event.toolName === "grep" || event.toolName === "ctx_execute";
-    const grepLike = event.toolName === "grep" || event.toolName === "ffgrep";
+    const grepLike = event.toolName === "grep";
     if (!normalize && !grepLike && event.toolName !== "read") return;
     if (!Array.isArray(event.content) || event.content.length !== 1) return;
     const block = event.content[0] as { type?: string; text?: string };
@@ -1006,12 +980,9 @@ export default function leanTools(pi: ExtensionAPI) {
     compressSkillList(options, ctx.model?.api, config.alwaysSkills);
     if (initialized || explicitTools) return;
     const active = pi.getActiveTools();
-    const all = pi.getAllTools?.();
-    const available = all
-      ? new Set(all.map((tool) => typeof tool === "string" ? tool : tool.name))
-      : null;
+    const available = new Set(pi.getAllTools().map((tool) => tool.name));
     const trimmed = active.filter(
-      (name) => !(optionalTools.has(name) && (!available || available.has(name))),
+      (name) => !(optionalTools.has(name) && available.has(name)),
     );
     if (trimmed.length !== active.length) pi.setActiveTools(trimmed);
     initialized = true;

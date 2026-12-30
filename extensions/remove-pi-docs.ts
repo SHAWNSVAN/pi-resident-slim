@@ -11,7 +11,7 @@ const RUN_MARKER = "pi-docs";
 
 interface RunMarker {
 	/** Approximate size of the guidance that request added. */
-	tokens?: number;
+	tokens: number;
 }
 
 /** Coarse estimate rounded to the nearest ten; Pi's guidance is about 500 tokens. */
@@ -29,8 +29,8 @@ export default function piSlim(pi: ExtensionAPI) {
 	// estimated token size. The wording names no direction: compaction or injected messages can
 	// separate the marker from the message it belongs to.
 	pi.registerEntryRenderer<RunMarker>(RUN_MARKER, (entry, _options, theme) => {
-		const tokens = entry.data?.tokens;
-		const detail = tokens ? ` (~${tokens} tokens)` : "";
+		const tokens = entry.data?.tokens ?? 0;
+		const detail = ` (~${tokens} tokens)`;
 		return new Text(`${theme.fg("accent", "📖 pi-docs")} ${theme.fg("muted", `this /pi run attached Pi's docs guidance to its message${detail}`)}`, 0, 0);
 	});
 

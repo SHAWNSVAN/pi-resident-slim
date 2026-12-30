@@ -1,5 +1,5 @@
-// Gate for integration-suite.mjs: it needs a global Pi install (>=0.87.1,
-// with its bundled deps) and pi-context-view (0.6.0 or 0.8.x-0.10.x). When a
+// Gate for integration-suite.mjs: it needs a global Pi install
+// with its bundled deps and pi-context-view (0.6.0 or 0.8.x-0.10.x). When a
 // prerequisite is missing the suite registers as skipped with the reason
 // instead of failing; unit tests still cover the logic. All checks are
 // synchronous and run before anything from Pi is loaded, so a missing

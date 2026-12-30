@@ -43,6 +43,7 @@ const four = () => [skill('alpha'), skill('beta'), skill('gamma'), skill('delta'
 const options = (overrides = {}) => ({
   cwd: '/tmp/project',
   selectedTools: ['read', 'bash', 'edit', 'write'],
+  hiddenTools: [],
   sections: {},
   skills: four(),
   ...overrides,
@@ -70,8 +71,10 @@ function registerBeforeStart(piOverrides = {}) {
   const activeCalls = [];
   leanTools({
     on: (event, fn) => { if (event === 'before_agent_start') handler = fn; },
+    registerTool: () => {},
     getActiveTools: () => ['read', 'bash'],
     setActiveTools: (tools) => activeCalls.push(tools),
+    getAllTools: () => ['read', 'bash', 'mcp', 'ctx_stats'].map((name) => ({ name })),
     ...piOverrides,
   });
   return { handler, activeCalls };
@@ -426,8 +429,10 @@ test('handler: non-Godot projects keep web skills, compressed', () => {
   let handler;
   leanTools({
     on: (_event, fn) => { handler = fn; },
+    registerTool: () => {},
     getActiveTools: () => ['read'],
     setActiveTools: () => {},
+    getAllTools: () => [],
   });
   const opts = options({ skills: [...four(), skill('modern-web-guidance')] });
   handler({ systemPromptOptions: opts }, { cwd: '/tmp/not-godot', model: undefined });

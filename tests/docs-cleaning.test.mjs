@@ -32,6 +32,7 @@ const {
   hasDocsGuidance,
   injectDocsIntoUserMessage,
   isBuiltinDocs,
+  learnNativeDocs,
   renderDocsBlock,
   stripPiDocs,
 } = await loadEntry();
@@ -39,55 +40,58 @@ const {
 const userText = (message) => typeof message.content === 'string' ? message.content
   : message.content.map((part) => part.type === 'text' ? part.text : '').join('');
 
-const legacyDocs = () => [
-  'Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):',
+const nativeDocs = [
+  'Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):',
   '- Main documentation: /opt/pi/docs',
   '- Additional docs: /opt/pi/examples',
   '- Examples: /opt/pi/examples/ (extensions, custom tools, SDK)',
   '- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory',
-  '- When asked about: extensions (docs/extensions.md, examples/extensions/), themes, skills, environment variables (docs/environment-variables.md)',
+  '- When asked about: extensions (docs/extensions.md, examples/extensions/), themes, skills, MCP, codemode (docs/codemode.md), environment variables (docs/environment-variables.md)',
   '- When working on pi topics, read the docs and examples, and follow .md cross-references before implementing',
   '- Always read pi .md files completely and follow links to related docs (e.g., tui.md for TUI API details)',
 ].join('\n');
+const docsBlock = () => `<docs>\n${nativeDocs}\n</docs>`;
+const bootstrap = {};
+learnNativeDocs(bootstrap, () => `<context>\n<docs>\n${bootstrap.sections?.docs ?? nativeDocs}\n</docs>\n</context>`);
 
 test('stripPiDocs leaves docs-free text untouched, including tags and fences', () => {
-  assert.equal(isBuiltinDocs(legacyDocs()), true);
+  assert.equal(isBuiltinDocs(nativeDocs), true);
   for (const text of [
     'plain project rules\nwith <other>tags</other>',
-    '```md\n' + legacyDocs() + '\n```',
+    '```md\n' + docsBlock() + '\n```',
     'alpha\n\n' + 'x'.repeat(5000),
   ]) {
     assert.equal(stripPiDocs(text), text);
   }
-  assert.equal(stripPiDocs(`${legacyDocs()}\n\nKeep this`), 'Keep this');
+  assert.equal(stripPiDocs(`${docsBlock()}\n\nKeep this`), 'Keep this');
 });
 
 test('cleanSystemMessage caches string cleaning and invalidates on content change', () => {
-  const message = { role: 'system', content: `${legacyDocs()}\n\nFirst rules` };
+  const message = { role: 'system', content: `${docsBlock()}\n\nFirst rules` };
   const first = cleanSystemMessage(message);
   assert.equal(first.content, 'First rules');
   assert.equal(cleanSystemMessage(message).content, 'First rules');
-  message.content = `${legacyDocs()}\n\nSecond rules`;
+  message.content = `${docsBlock()}\n\nSecond rules`;
   const second = cleanSystemMessage(message);
   assert.equal(second.content, 'Second rules');
   assert.notEqual(second, first);
 });
 
 test('cleanSystemMessage caches blocks and invalidates on text change', () => {
-  const block = { type: 'text', text: `${legacyDocs()}\n\nKeep block`, textSignature: 'sig' };
+  const block = { type: 'text', text: `${docsBlock()}\n\nKeep block`, textSignature: 'sig' };
   const message = { role: 'system', content: [block] };
   const first = cleanSystemMessage(message);
   assert.equal(first.content[0].text, 'Keep block');
   assert.equal('textSignature' in first.content[0], false);
   const repeat = cleanSystemMessage(message);
   assert.equal(repeat.content[0].text, 'Keep block');
-  block.text = `${legacyDocs()}\n\nChanged block`;
+  block.text = `${docsBlock()}\n\nChanged block`;
   const changed = cleanSystemMessage(message);
   assert.equal(changed.content[0].text, 'Changed block');
 });
 
 test('cleanSystemMessage clones cached sections and follows mutations', () => {
-  const sections = { docs: legacyDocs(), other: 'keep' };
+  const sections = { docs: nativeDocs, other: 'keep' };
   const message = { role: 'system', content: '', sections };
   const first = cleanSystemMessage(message);
   assert.equal(first.sections.docs, null);
