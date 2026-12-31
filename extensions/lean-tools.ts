@@ -563,19 +563,22 @@ export function injectBatchGuidance(options: BuildSystemPromptOptions): boolean 
 
 const RESULT_CAP_BYTES = 3800; // under context-mode's 4,096 cut, header included
 const RESULT_CAP_TRIGGER = 4096;
-const decoder = new TextDecoder("utf-8", { fatal: false });
 const byteLen = (s: string): number => Buffer.byteLength(s, "utf8");
 
 function sliceBytes(s: string, maxBytes: number): string {
   const bytes = Buffer.from(s, "utf8");
   if (bytes.length <= maxBytes) return s;
-  return decoder.decode(bytes.subarray(0, maxBytes));
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf8");
 }
 
 function sliceBytesTail(s: string, maxBytes: number): string {
   const bytes = Buffer.from(s, "utf8");
   if (bytes.length <= maxBytes) return s;
-  return decoder.decode(bytes.subarray(bytes.length - maxBytes));
+  let start = Math.max(0, bytes.length - maxBytes);
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
+  return bytes.subarray(start).toString("utf8");
 }
 
 /**
@@ -761,12 +764,93 @@ function capGrepResult(toolName: string, text: string, truncated: boolean): stri
   return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
 }
 
+function stripPiReadPaginationNote(text: string): string {
+  return text.replace(
+    /\n\n\[(?:(?:Showing lines \d+-\d+ of \d+(?: \([^)]*\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.)\]$/,
+    "",
+  );
+}
+
+function capPaginatedReadResult(
+  text: string,
+  totalBytes: number,
+  startLine: number,
+  path: string,
+  pageLimit: number,
+): string {
+  const normalized = text.replace(/\n$/, "");
+  const lines = stripPiReadPaginationNote(normalized).split("\n");
+  const readArg = path
+    ? (/[\s\"'`]/.test(path) ? JSON.stringify(path) : path)
+    : "";
+  const readCommand = readArg ? `read ${readArg}` : "read";
+  const continuation = (nextLine: number): string =>
+    `续读：${readCommand} offset=${nextLine} limit=${pageLimit}。`;
+  const prefixHeader = (nextLine: number): string =>
+    `[lean-tools: read 结果 ${totalBytes} 字节 / ${lines.length} 行，` +
+    `从第 ${startLine} 行起返回连续前缀（行号|原文，edit 时勿带行号前缀）。${continuation(nextLine)}]`;
+  const fragmentHeader = (lineNo: number): string =>
+    `[lean-tools: read 结果 ${totalBytes} 字节 / ${lines.length} 行，` +
+    `第 ${lineNo} 行超出整页预算，仅返回该行片段（行号|原文，edit 时勿带行号前缀）。${continuation(lineNo + 1)}]`;
+  const lineCost = (index: number): number =>
+    byteLen(`${startLine + index}|${lines[index] ?? ""}`) + 1;
+  const maxHeaderBytes = byteLen(prefixHeader(startLine + lines.length));
+  const bodyBudget = RESULT_CAP_BYTES - maxHeaderBytes;
+  let completeCount = 0;
+  let completeBytes = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const cost = lineCost(i);
+    if (completeBytes + cost > bodyBudget) break;
+    completeBytes += cost;
+    completeCount++;
+  }
+  const prefixOutput = (count: number, header: string): string =>
+    [header, ...lines.slice(0, count).map((line, i) => `${startLine + i}|${line}`)].join("\n");
+  if (completeCount === lines.length) {
+    const nextLine = startLine + completeCount;
+    const out = prefixOutput(completeCount, prefixHeader(nextLine));
+    return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
+  }
+  if (completeCount === 0) {
+    const line = lines[0] ?? "";
+    const fullHeader = prefixHeader(startLine + 1);
+    const oneLine = `${fullHeader}\n${startLine}|${line}`;
+    if (byteLen(oneLine) <= RESULT_CAP_BYTES) return oneLine;
+    const header = fragmentHeader(startLine);
+    const prefix = `${startLine}|`;
+    const marker = "…";
+    const rawBudget = RESULT_CAP_BYTES - byteLen(header) - 1 - byteLen(prefix) - byteLen(marker);
+    if (rawBudget <= 0) {
+      const out = `${header}\n${prefix}${marker}`;
+      return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
+    }
+    return `${header}\n${prefix}${sliceBytes(line, rawBudget)}${marker}`;
+  }
+  const nextIndex = completeCount;
+  if (lineCost(nextIndex) > bodyBudget) {
+    const lineNo = startLine + nextIndex;
+    const header = fragmentHeader(lineNo);
+    const prefix = `${lineNo}|`;
+    const marker = "…";
+    const rawBudget = RESULT_CAP_BYTES - byteLen(header) - completeBytes - 1 - byteLen(prefix) - byteLen(marker);
+    if (rawBudget > 0) {
+      const complete = lines.slice(0, completeCount).map((line, i) => `${startLine + i}|${line}`);
+      const fragment = `${prefix}${sliceBytes(lines[nextIndex] ?? "", rawBudget)}${marker}`;
+      return [header, ...complete, fragment].join("\n");
+    }
+  }
+  const nextLine = startLine + completeCount;
+  const out = prefixOutput(completeCount, prefixHeader(nextLine));
+  return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
+}
+
 export function capWideResult(
   toolName: string,
   text: string,
   startLine = 1,
   isError = false,
   truncated = false,
+  readOptions?: { paginated?: boolean; path?: string; pageLimit?: number },
 ): string | null {
   if (toolName === "grep") {
     return capGrepResult(toolName, text, truncated);
@@ -774,6 +858,18 @@ export function capWideResult(
   if (toolName !== "read") return null;
   const totalBytes = byteLen(text);
   if (totalBytes <= RESULT_CAP_TRIGGER) return null;
+  if (readOptions?.paginated && !isError) {
+    const pageLimit = typeof readOptions.pageLimit === "number" && readOptions.pageLimit > 0
+      ? Math.floor(readOptions.pageLimit)
+      : 80;
+    return capPaginatedReadResult(
+      text,
+      totalBytes,
+      startLine,
+      typeof readOptions.path === "string" ? readOptions.path : "",
+      pageLimit,
+    );
+  }
   const body = text.replace(/\n$/, "");
   const lines = body.split("\n");
   const numbered = lines.map((line, i) => `${startLine + i}|${line}`);
@@ -953,17 +1049,33 @@ export default function leanTools(pi: ExtensionAPI) {
     const text = normalize
       ? normalizeCommandOutput(event.toolName, block.text)
       : block.text;
-    const offset = (event.input as { offset?: unknown } | undefined)?.offset;
+    const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown } | undefined;
+    const offset = input?.offset;
     const startLine = event.toolName === "read" && typeof offset === "number" && offset > 0
       ? Math.floor(offset)
       : 1;
+    const paginated = event.toolName === "read" && (input?.offset !== undefined || input?.limit !== undefined);
+    const pageLimit = typeof input?.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+      ? Math.floor(input.limit)
+      : 80;
     const details = (event as { details?: Record<string, unknown> }).details;
     const detailsTruncated = grepLike && (
       ((details?.matchLimitReached as number | undefined) ?? 0) > 0 ||
       (details?.truncation as { truncated?: unknown } | undefined)?.truncated === true ||
       details?.linesTruncated === true
     );
-    const capped = capWideResult(event.toolName, text, startLine, event.isError === true, detailsTruncated);
+    const capped = capWideResult(
+      event.toolName,
+      text,
+      startLine,
+      event.isError === true,
+      detailsTruncated,
+      {
+        paginated,
+        path: typeof input?.path === "string" ? input.path : "",
+        pageLimit,
+      },
+    );
     if (capped !== null) return { content: [{ type: "text", text: capped }] };
     if (normalize && text !== block.text) return { content: [{ type: "text", text }] };
   });

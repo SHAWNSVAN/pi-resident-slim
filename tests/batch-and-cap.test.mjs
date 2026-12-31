@@ -181,6 +181,157 @@ test('ctx_execute normalizes ANSI, progress, duplicates, and grep context', () =
   assert.equal(normalizeCommandOutput('read', input), input);
 });
 
+const stripPiReadNote = (text) =>
+  text.replace(
+    /\n\n\[(?:(?:Showing lines \d+-\d+ of \d+(?: \([^)]*\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.)\]$/,
+    '',
+  );
+
+const nativeRead = (source, offset = 1, limit = source.length) => {
+  const start = Math.max(0, offset - 1);
+  const selected = source.slice(start, start + limit);
+  let text = selected.join('\n');
+  const consumed = start + selected.length;
+  if (limit !== source.length && consumed < source.length) {
+    const remaining = source.length - consumed;
+    text += `\n\n[${remaining} more lines in file. Use offset=${consumed + 1} to continue.]`;
+  }
+  return text;
+};
+
+const parseHint = (text) => {
+  const match = /续读：read\s+(\S+)\s+offset=(\d+)\s+limit=(\d+)。/.exec(text);
+  assert.ok(match, `missing continuation hint in: ${text.split('\n')[0]}`);
+  return { path: match[1], offset: Number(match[2]), limit: Number(match[3]) };
+};
+
+test('paginated read caps to contiguous prefix and follows hints across UTF-8 dense pages', () => {
+  const source = Array.from({ length: 166 }, (_, i) =>
+    `第${i + 1}行：分页读取回归样本内容 ${'x'.repeat(18)} item${i + 1}`,
+  );
+  const total = source.reduce((sum, line) => sum + bytes(line) + 1, 0);
+  assert.ok(total > 10000 && total < 14000, `fixture bytes ${total}`);
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
+  const path = 'fixtures/dense-sample.md';
+  const pages = [];
+  const joined = [];
+  let offset = 1;
+  let limit = 80;
+  for (let guard = 0; guard < 12; guard++) {
+    const raw = nativeRead(source, offset, limit);
+    const result = handler({
+      toolName: 'read',
+      content: [{ type: 'text', text: raw }],
+      input: { path, offset, limit },
+    });
+    const text = result?.content?.[0]?.text ?? raw;
+    const capped = result !== undefined;
+    let rows;
+    let next = null;
+    if (capped) {
+      assert.ok(bytes(text) <= 3800, `capped page ${bytes(text)} bytes`);
+      assert.match(text, /^\[lean-tools: read /);
+      rows = text.split('\n').flatMap((row) => {
+        const match = /^(\d+)\|(.*)$/.exec(row);
+        return match ? [{ line: Number(match[1]), text: match[2] }] : [];
+      });
+      next = parseHint(text);
+      assert.equal(next.path, path);
+      assert.equal(next.offset, rows[rows.length - 1].line + 1);
+    } else {
+      rows = stripPiReadNote(text).split('\n').map((line, i) => ({ line: offset + i, text: line }));
+    }
+    assert.equal(rows[0].line, offset);
+    for (let i = 1; i < rows.length; i++) {
+      assert.equal(rows[i].line, rows[i - 1].line + 1, 'page rows must be contiguous');
+    }
+    pages.push({
+      offset,
+      limit,
+      bytes: bytes(text),
+      from: rows[0].line,
+      to: rows[rows.length - 1].line,
+      next,
+      capped,
+    });
+    joined.push(...rows.map((row) => row.text));
+    if (!next) break;
+    offset = next.offset;
+    limit = next.limit;
+  }
+  assert.ok(pages.length >= 2, JSON.stringify(pages));
+  assert.ok(pages.some((page) => page.capped));
+  assert.ok(pages.some((page) => !page.capped));
+  assert.deepEqual(joined, source);
+});
+
+test('paginated read accepts limit-only and offset-only inputs', () => {
+  const source = Array.from({ length: 166 }, (_, i) =>
+    `第${i + 1}行：分页读取回归样本内容 ${'x'.repeat(18)} item${i + 1}`,
+  );
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
+  const path = 'fixtures/params.md';
+  const limitOnly = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: nativeRead(source, 1, 80) }],
+    input: { path, limit: 80 },
+  });
+  assert.ok(limitOnly);
+  const limitHint = parseHint(limitOnly.content[0].text);
+  assert.equal(limitHint.path, path);
+  assert.equal(limitHint.offset, 1 + limitOnly.content[0].text.split('\n')
+    .filter((row) => /^\d+\|/.test(row)).length);
+  assert.equal(limitHint.limit, 80);
+  const offsetOnly = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: nativeRead(source, 1, source.length) }],
+    input: { path, offset: 1 },
+  });
+  assert.ok(offsetOnly);
+  const offsetHint = parseHint(offsetOnly.content[0].text);
+  assert.equal(offsetHint.path, path);
+  assert.ok(offsetHint.offset > 1);
+  assert.equal(offsetHint.limit, 80);
+});
+
+test('paginated read fragments an over-budget single line and advances past it', () => {
+  const huge = `第1行超长内容：${'中'.repeat(2400)} END-OF-HUGE-LINE`;
+  const tail = Array.from({ length: 10 }, (_, i) =>
+    `普通行 ${i + 2} ${'y'.repeat(40)}`,
+  );
+  const source = [huge, ...tail];
+  assert.ok(bytes(huge) > 3800);
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
+  const path = 'fixtures/huge-line.txt';
+  const raw = nativeRead(source, 1, source.length);
+  const result = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: raw }],
+    input: { path, offset: 1, limit: 80 },
+  });
+  assert.ok(result);
+  const text = result.content[0].text;
+  assert.ok(bytes(text) <= 3800, `fragment page ${bytes(text)} bytes`);
+  assert.match(text, /第 1 行超出整页预算，仅返回该行片段/);
+  assert.match(text, /^1\|/m);
+  assert.match(text, /…$/m);
+  assert.doesNotMatch(text, /END-OF-HUGE-LINE/);
+  const next = parseHint(text);
+  assert.equal(next.path, path);
+  assert.equal(next.offset, 2);
+  assert.equal(next.limit, 80);
+  const nextRaw = nativeRead(source, next.offset, next.limit);
+  const second = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: nextRaw }],
+    input: { path, offset: next.offset, limit: next.limit },
+  });
+  assert.equal(second?.content?.[0]?.text ?? nextRaw, tail.join('\n'));
+});
+
 test('tool_result seam normalizes bash/grep/ctx_execute and leaves read unchanged', () => {
   let handler;
   leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
@@ -207,7 +358,6 @@ test('tool_result seam normalizes bash/grep/ctx_execute and leaves read unchange
   const readWide = handler({
     toolName: 'read',
     content: [{ type: 'text', text: readWideRaw }],
-    input: { offset: 1 },
   });
   assert.equal(readWide.content[0].text, capWideResult('read', readWideRaw, 1, false));
   assert.equal(
