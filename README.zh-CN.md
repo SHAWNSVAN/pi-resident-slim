@@ -7,7 +7,7 @@
 ## 功能
 
 - 按需提供文档指引：普通请求中移除 Pi 的内置文档指引。`/pi <request>` 在 `message_end` 时把当前宿主渲染的原生 Pi 文档指引一次性写入该用户消息（`<pi_docs>` 内），由 Pi 持久化进 transcript，供该次运行的工具轮次使用，后续轮次看到的是同一条历史消息。系统提示词前缀保持不变，普通用户消息不会获得指引；自定义或项目文档以及代码块中的示例会保留；强制提示词会在发送前清理。
-- 延迟加载可选工具：首次 agent 启动时，从 active 工具列表移除 `mcp`、`web_access`，以及 `ctx_batch`、`ctx_batch_execute`、`ctx_execute_file`、`ctx_fetch_and_index`、`ctx_index`、`ctx_resume`、`ctx_stats`、`ctx_doctor`、`ctx_upgrade`、`ctx_purge`、`ctx_insight`。`ctx_execute` 与 `ctx_search` 保持 active。显式传入 `--tools` 会关闭这次初始裁剪。
+- 延迟加载可选工具：首次启动或 `new_session` 时，从 active 工具列表移除 `mcp`、`web_access`，以及 `ctx_batch`、`ctx_batch_execute`、`ctx_execute_file`、`ctx_fetch_and_index`、`ctx_index`、`ctx_resume`、`ctx_stats`、`ctx_doctor`、`ctx_upgrade`、`ctx_purge`、`ctx_insight`；恢复、分支与 reload 时，保留 transcript 声明为 active 的可选工具，裁剪未声明的可选工具。`ctx_execute` 与 `ctx_search` 保持 active。显式传入 `--tools` 会关闭这次裁剪。
 - 按需加载器：注册 `load_tools`，按工具名或子串把匹配且可用的可选工具加入 active 列表。它只覆盖上一项列出的可选工具集（如 `ctx_stats`），不包含 `grep`、`find`、`ls`。加载后的工具在本次会话余下时间保持 active；其他扩展（如 `tool-curfew` 对 `ctx_stats`）的后续裁剪仍会生效。
 - 原生工具发现：使用 Pi 内置工具定义，以 `deferred` exposure 注册 `grep`、`find`、`ls`，三项工具的 schema 不进入直接工具声明，直到 Pi 原生的 `tool_search` 找到并激活它们。`load_tools` 既不列出也不加载这三项。激活后它们直接声明，保留原有 schema 与执行器；后续回合、恢复与会话分支中的激活状态遵循 Pi 原生的 active 工具状态语义。空查询、无匹配、重复查询和未注册查询维持 Pi 原生处理，不会激活其他工具。
 - Codemode：启用 Pi 的 `codemode` 后，脚本只能调用 `grep`、`find`、`ls`；脚本调用其他任何工具（包括已激活或动态注册的工具）都会在执行前被拒绝并返回错误，被拒绝工具的执行器不会运行。三项工具在 `tool_search` 激活直调前即可从脚本调用，并保留原有 schema 与结果处理：被允许的 `grep` 调用仍执行输出规范化、宽结果上限与多文件轮转。发往模型的 `codemode` 工具描述会改写为：脚本只能调用 `grep`、`find`、`ls`，`read`、`bash` 和其他正常工具应在脚本外调用；已有脚本名称和签名时可直接调用，`return await api(...)` 用于查询缺失的 API 信息；其他工具的描述不变。

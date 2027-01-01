@@ -190,6 +190,301 @@ return out;`;
   console.log('ok codemode: outbound guidance, approved nested call, rejected nested bash');
 }
 
+const SESSION_FIXTURE = `export default function (pi) {
+  pi.registerTool({
+    name: 'ctx_stats', label: 'ctx_stats', description: 'ctx_stats fixture',
+    parameters: { type: 'object', properties: {} },
+    async execute() { return { content: [{ type: 'text', text: 'ctx_stats ok' }], details: {} }; },
+  });
+  pi.registerCommand('test-reload', {
+    description: 'reload runtime',
+    handler: async (_args, ctx) => { await ctx.reload(); },
+  });
+}\n`;
+
+function launchRpc(args, cwd, agentDir, env = {}) {
+  const child = spawn(bin, args, {
+    cwd, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', d => (stderr += d));
+  const waiters = [];
+  createInterface({ input: child.stdout }).on('line', line => {
+    let record; try { record = JSON.parse(line); } catch { return; }
+    for (const w of [...waiters]) if (w.match(record)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(record); }
+  });
+  const waitFor = match => new Promise((resolve, reject) => {
+    waiters.push({ match, resolve });
+    setTimeout(() => reject(new Error(`session host timed out; stderr:\n${stderr}`)), 30000).unref();
+  });
+  let seq = 0;
+  const command = async record => {
+    const id = `c${++seq}`;
+    const response = waitFor(r => r.type === 'response' && r.id === id);
+    child.stdin.write(JSON.stringify({ ...record, id }) + '\n');
+    const result = await response;
+    assert.notEqual(result.success, false, `command failed: ${JSON.stringify(result)}`);
+    return result;
+  };
+  const prompt = async message => {
+    const id = `p${++seq}`;
+    const response = waitFor(r => r.type === 'response' && r.id === id);
+    const settled = waitFor(r => r.type === 'agent_settled');
+    child.stdin.write(JSON.stringify({ id, type: 'prompt', message }) + '\n');
+    const result = await response;
+    assert.notEqual(result.success, false, `prompt failed: ${JSON.stringify(result)}`);
+    if (result.data?.disposition !== 'handled') await settled;
+    return result;
+  };
+  const close = async () => {
+    if (child.exitCode !== null) return;
+    child.kill();
+    await new Promise(resolve => child.once('exit', resolve));
+  };
+  return { command, prompt, close, state: async () => (await command({ type: 'get_state' })).data, stderr: () => stderr };
+}
+
+function sessionProfile(agentDir, cwd, port) {
+  writeFileSync(join(cwd, 'sample.txt'), 'needle\n');
+  writeFileSync(join(agentDir, 'models.json'), JSON.stringify({ providers: { fake: {
+    baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'offline',
+    models: [{ id: 'offline', name: 'offline', reasoning: false, input: ['text'], contextWindow: 100000, maxTokens: 1024 }],
+  } } }));
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({
+    compaction: { enabled: false, keepRecentTokens: 0 }, retry: { enabled: false },
+  }));
+  const fixture = join(agentDir, 'session-fixture.ts');
+  writeFileSync(fixture, SESSION_FIXTURE);
+  const lean = resolve(dirname(fileURLToPath(import.meta.url)), '../extensions/lean-tools.ts');
+  return ['--mode', 'rpc', '--no-extensions', '-ns', '-np', '-nc', '--no-themes',
+    '-e', lean, '-e', fixture, '--provider', 'fake', '--model', 'offline'];
+}
+
+function sessionProvider(handle) {
+  const requests = [];
+  let failure;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => (body += chunk));
+    req.on('end', () => {
+      const request = JSON.parse(body);
+      requests.push(request);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const chunk = o => res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 0, model: 'offline', ...o })}\n\n`);
+      const text = content => {
+        chunk({ choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: null }] });
+        chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+        res.end('data: [DONE]\n\n');
+      };
+      const toolCall = (id, name, args) => {
+        chunk({ choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] });
+        chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+        res.end('data: [DONE]\n\n');
+      };
+      try {
+        handle(request, { text, toolCall });
+      } catch (error) {
+        failure ??= error;
+        text('HANDLER FAILED');
+      }
+    });
+  });
+  return { server, requests, getFailure: () => failure, checkFailure: () => { if (failure) throw failure; } };
+}
+
+const toolNames = request => (request.tools ?? []).map(tool => tool.function?.name ?? tool.name);
+const lastToolResults = request => (request.messages ?? [])
+  .filter(m => m.role === 'tool' || m.role === 'toolResult')
+  .map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content))
+  .join('\n');
+
+async function runSessionRetention() {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-slim-retention-cwd-'));
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-slim-retention-agent-'));
+  let compacting = false;
+  let summaryRequests = 0;
+  let index = 0;
+  const provider = sessionProvider((request, reply) => {
+    if (compacting) {
+      summaryRequests += 1;
+      reply.text('COMPACT SUMMARY');
+      return;
+    }
+    const i = index++;
+    const names = toolNames(request);
+    const declared = names.includes('ctx_stats');
+    const sample = join(cwd, 'sample.txt');
+    if (i === 0) {
+      assert.equal(declared, false, 'cold session hides ctx_stats');
+      reply.toolCall('l0', 'load_tools', { query: 'ctx_stats' });
+      return;
+    }
+    if (i <= 20) {
+      assert.equal(declared, true, `turn ${i}: ctx_stats still declared`);
+      if (i === 20) reply.text('settled');
+      else reply.toolCall(`r${i}`, 'read', { path: sample });
+      return;
+    }
+    if (i === 21) {
+      assert.equal(declared, true, 'after agent_settled ctx_stats still declared');
+      reply.toolCall('u0', 'ctx_stats', {});
+      return;
+    }
+    if (i === 22) {
+      assert.equal(declared, true, 'direct ctx_stats call declared');
+      assert.match(lastToolResults(request), /ctx_stats ok/, 'direct ctx_stats call succeeds after settle');
+      reply.text('after settle ok');
+      return;
+    }
+    if (i === 23) {
+      assert.equal(declared, true, 'first request after compaction declares ctx_stats');
+      reply.toolCall('u1', 'ctx_stats', {});
+      return;
+    }
+    if (i === 24) {
+      assert.equal(declared, true, 'direct ctx_stats call declared after compaction');
+      assert.match(lastToolResults(request), /ctx_stats ok/, 'direct ctx_stats call succeeds after compaction');
+      reply.text('after compaction ok');
+      return;
+    }
+    if (i === 25) {
+      assert.equal(declared, false, 'new_session restores default tools');
+      assert.ok(names.includes('load_tools'), 'default resident load_tools present after new_session');
+      reply.text('new session ok');
+      return;
+    }
+    throw new Error(`unexpected provider request ${i}`);
+  });
+  await new Promise(r => provider.server.listen(0, '127.0.0.1', r));
+  const args = sessionProfile(agentDir, cwd, provider.server.address().port);
+  const client = launchRpc(args, cwd, agentDir);
+  try {
+    await client.prompt('load');
+    provider.checkFailure();
+    await client.prompt('after settle');
+    provider.checkFailure();
+    compacting = true;
+    await client.command({ type: 'compact' });
+    compacting = false;
+    assert.ok(summaryRequests > 0, 'manual compaction used the provider summarizer');
+    await client.prompt('after compact');
+    provider.checkFailure();
+    await client.command({ type: 'new_session' });
+    await client.prompt('new session');
+    provider.checkFailure();
+    assert.equal(index, 26, `expected 26 normal provider requests, got ${index}`);
+  } finally {
+    await client.close();
+    provider.server.close();
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+  console.log('ok session retention: 20+ turns, settle, compaction, and new_session');
+}
+
+async function runSessionState() {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-slim-state-cwd-'));
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-slim-state-agent-'));
+  let index = 0;
+  const provider = sessionProvider((request, reply) => {
+    const i = index++;
+    const names = toolNames(request);
+    const declared = names.includes('ctx_stats');
+    if (i === 0) {
+      assert.equal(declared, false, 'cold startup hides ctx_stats');
+      reply.text('cold ok');
+      return;
+    }
+    if (i === 1) {
+      assert.equal(declared, false, 'before load ctx_stats hidden');
+      reply.toolCall('l0', 'load_tools', { query: 'ctx_stats' });
+      return;
+    }
+    if (i === 2) {
+      assert.equal(declared, true, 'load activates ctx_stats');
+      reply.text('loaded');
+      return;
+    }
+    if (i === 3) {
+      assert.equal(declared, true, 'reload keeps ctx_stats declared');
+      reply.text('reloaded');
+      return;
+    }
+    if (i === 4) {
+      assert.equal(declared, true, 'fork after activation inherits ctx_stats');
+      reply.toolCall('u0', 'ctx_stats', {});
+      return;
+    }
+    if (i === 5) {
+      assert.equal(declared, true, 'fork after activation can call ctx_stats');
+      assert.match(lastToolResults(request), /ctx_stats ok/, 'fork after activation direct call succeeds');
+      reply.text('fork after ok');
+      return;
+    }
+    if (i === 6) {
+      assert.equal(declared, false, 'fork before activation does not inherit ctx_stats');
+      reply.text('fork before ok');
+      return;
+    }
+    if (i === 7) {
+      assert.equal(declared, true, 'resume restores ctx_stats from transcript');
+      reply.toolCall('u1', 'ctx_stats', {});
+      return;
+    }
+    if (i === 8) {
+      assert.equal(declared, true, 'resumed session can call ctx_stats');
+      assert.match(lastToolResults(request), /ctx_stats ok/, 'resume direct call succeeds');
+      reply.text('resume ok');
+      return;
+    }
+    throw new Error(`unexpected provider request ${i}`);
+  });
+  await new Promise(r => provider.server.listen(0, '127.0.0.1', r));
+  const args = sessionProfile(agentDir, cwd, provider.server.address().port);
+  const first = launchRpc(args, cwd, agentDir);
+  let sessionFile;
+  try {
+    await first.prompt('cold');
+    provider.checkFailure();
+    await first.prompt('load');
+    provider.checkFailure();
+    sessionFile = (await first.state()).sessionFile;
+    assert.ok(sessionFile && existsSync(sessionFile), `session file persisted: ${sessionFile}`);
+    await first.prompt('/test-reload');
+    await first.prompt('after reload');
+    provider.checkFailure();
+    const forkMessages = (await first.command({ type: 'get_fork_messages' })).data.messages;
+    const afterLoad = forkMessages.find(m => m.text === 'after reload');
+    assert.ok(afterLoad, 'after-reload fork target present');
+    await first.command({ type: 'fork', entryId: afterLoad.entryId });
+    await first.prompt('fork after');
+    provider.checkFailure();
+    await first.command({ type: 'switch_session', sessionPath: sessionFile });
+    const beforeForkMessages = (await first.command({ type: 'get_fork_messages' })).data.messages;
+    const coldEntry = beforeForkMessages.find(m => m.text === 'cold');
+    assert.ok(coldEntry, 'cold fork target present');
+    await first.command({ type: 'fork', entryId: coldEntry.entryId });
+    await first.prompt('fork before');
+    provider.checkFailure();
+  } finally {
+    await first.close();
+  }
+  const resumed = launchRpc([...args, '--session', sessionFile], cwd, agentDir);
+  try {
+    await resumed.prompt('resume');
+    provider.checkFailure();
+    assert.equal(index, 9, `expected 9 provider requests, got ${index}`);
+  } finally {
+    await resumed.close();
+    provider.server.close();
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+  console.log('ok session state: reload, fork after/before activation, resume');
+}
+
 await run(false);
 await run(true);
 await runCodemode();
+await runSessionRetention();
+await runSessionState();

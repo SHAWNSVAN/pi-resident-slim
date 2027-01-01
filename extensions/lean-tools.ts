@@ -890,23 +890,8 @@ export default function leanTools(pi: ExtensionAPI) {
   };
   let initialized = false;
   let skillConfig: SkillConfig | undefined;
-  let currentTurn = 0;
-  const loadedDeferred = new Map<string, { loadedTurn: number; lastUsedTurn: number }>();
-  const IDLE_LOADED_TOOL_TURNS = 20;
-  const evictLoadedTools = (predicate: (state: { loadedTurn: number; lastUsedTurn: number }) => boolean) => {
-    const remove = new Set<string>();
-    for (const [name, state] of loadedDeferred) {
-      if (predicate(state)) remove.add(name);
-    }
-    if (remove.size === 0) return;
-    const active = pi.getActiveTools();
-    const next = active.filter((name) => !remove.has(name));
-    if (next.length !== active.length) pi.setActiveTools(next);
-    for (const name of remove) loadedDeferred.delete(name);
-  };
   // Deferred-tool loader: one small resident schema instead of the whole
-  // optional set. Loaded tools are evicted in batches after 20 idle turns or
-  // at compaction; reloading through load_tools restores them.
+  // optional set. Loaded tools stay active for the rest of the session.
   pi.registerTool({
     name: "load_tools",
     label: "load_tools",
@@ -915,8 +900,8 @@ export default function leanTools(pi: ExtensionAPI) {
       "ctx_batch, " +
       "ctx_batch_execute, ctx_execute_file, ctx_fetch_and_index, ctx_index, " +
       "ctx_resume, ctx_stats, ctx_doctor, ctx_upgrade, ctx_purge, ctx_insight. " +
-      "Call only when one of these is actually needed; loaded tools unload after " +
-      "20 unused turns or compaction, and can be loaded again.",
+      "Call only when one of these is actually needed; loaded tools stay active " +
+      "for the rest of the session.",
     parameters: {
       type: "object",
       properties: {
@@ -935,13 +920,6 @@ export default function leanTools(pi: ExtensionAPI) {
       );
       const added = matches.filter((name) => !active.includes(name));
       if (added.length > 0) pi.setActiveTools([...active, ...added]);
-      for (const name of matches) {
-        const existing = loadedDeferred.get(name);
-        loadedDeferred.set(name, {
-          loadedTurn: existing?.loadedTurn ?? currentTurn,
-          lastUsedTurn: currentTurn,
-        });
-      }
       const text = matches.length === 0
         ? `No deferred tool matches "${query}".`
         : `Loaded: ${matches.join(", ")}. Call them directly now.`;
@@ -949,20 +927,9 @@ export default function leanTools(pi: ExtensionAPI) {
     },
   });
   pi.on("session_start", (_event, ctx) => {
-    currentTurn = 0;
-    loadedDeferred.clear();
     for (const { create } of nativeDeferredTools) {
       pi.registerTool({ ...create(ctx.cwd), exposure: "deferred" });
     }
-  });
-  pi.on("turn_start", (event) => {
-    currentTurn = event.turnIndex;
-  });
-  pi.on("agent_settled", () => {
-    evictLoadedTools((state) => currentTurn - state.lastUsedTurn >= IDLE_LOADED_TOOL_TURNS);
-  });
-  pi.on("session_compact", () => {
-    evictLoadedTools(() => true);
   });
   pi.on("before_provider_request", (event) => rewriteCodemodePayload(event.payload));
   pi.on("tool_call", (event, ctx) => {
@@ -977,10 +944,6 @@ export default function leanTools(pi: ExtensionAPI) {
     if (reason) return { block: true, reason };
   });
   pi.on("tool_result", (event) => {
-    if (loadedDeferred.has(event.toolName)) {
-      const state = loadedDeferred.get(event.toolName);
-      if (state) state.lastUsedTurn = currentTurn;
-    }
     const normalize = event.toolName === "bash" || event.toolName === "grep" || event.toolName === "ctx_execute";
     const grepLike = event.toolName === "grep";
     if (!normalize && !grepLike && event.toolName !== "read") return;
@@ -1015,10 +978,23 @@ export default function leanTools(pi: ExtensionAPI) {
     }
     compressSkillList(options, ctx.model?.api, config.alwaysSkills);
     if (initialized || explicitTools) return;
+    const transcriptTools = new Set<string>();
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type !== "message" || entry.message.role !== "system") continue;
+      for (const tool of entry.message.toolsRemoved ?? []) transcriptTools.delete(tool.name);
+      for (const tool of entry.message.toolsAdded ?? []) transcriptTools.add(tool.name);
+    }
     const active = pi.getActiveTools();
     const available = new Set(pi.getAllTools().map((tool) => tool.name));
+    // Pi restores the transcript loadout on resume/fork/reload, activates unmentioned
+    // extension tools on registration, and starts new sessions with all tools active.
+    // Keep optional tools the transcript declares active; trim the rest.
     const trimmed = active.filter(
-      (name) => !(optionalTools.has(name) && available.has(name)),
+      (name) => !(
+        optionalTools.has(name) &&
+        available.has(name) &&
+        !transcriptTools.has(name)
+      ),
     );
     if (trimmed.length !== active.length) pi.setActiveTools(trimmed);
     initialized = true;

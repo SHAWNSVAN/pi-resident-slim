@@ -77,7 +77,13 @@ function registerBeforeStart(piOverrides = {}) {
     getAllTools: () => ['read', 'bash', 'mcp', 'ctx_stats'].map((name) => ({ name })),
     ...piOverrides,
   });
-  return { handler, activeCalls };
+  return {
+    handler: (event, ctx) => handler(event, {
+      sessionManager: { getBranch: () => [] },
+      ...ctx,
+    }),
+    activeCalls,
+  };
 }
 
 test('grouped rendering: root stated once, every name and description kept, sorted', () => {
@@ -435,7 +441,7 @@ test('handler: non-Godot projects keep web skills, compressed', () => {
     getAllTools: () => [],
   });
   const opts = options({ skills: [...four(), skill('modern-web-guidance')] });
-  handler({ systemPromptOptions: opts }, { cwd: '/tmp/not-godot', model: undefined });
+  handler({ systemPromptOptions: opts }, { cwd: '/tmp/not-godot', model: undefined, sessionManager: { getBranch: () => [] } });
   assert.ok(opts.sections.skills.includes('- modern-web-guidance:'));
 });
 
