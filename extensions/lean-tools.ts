@@ -8,6 +8,7 @@ import {
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Resident-surface trimming, merged from the standalone lean-tools extension:
 // optional/admin tools stay out of the active tool list (their schemas are
@@ -564,6 +565,113 @@ export function injectBatchGuidance(options: BuildSystemPromptOptions): boolean 
 const RESULT_CAP_BYTES = 3800; // under context-mode's 4,096 cut, header included
 const RESULT_CAP_TRIGGER = 4096;
 const byteLen = (s: string): number => Buffer.byteLength(s, "utf8");
+const READ_LINE_CHUNK_MAX = 3000;
+const READ_LINE_CONTINUATION_COMMAND = /^sed -n '(\d+)p' (.+) \| tail -c \+(\d+) \| head -c (\d+)$/;
+
+function shellQuoteToken(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function resolveReadHintPath(path: string): string {
+  let value = path;
+  if (value === "~") return homedir();
+  if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) {
+    value = join(homedir(), value.slice(2));
+  }
+  if (/^file:\/\//.test(value)) {
+    try {
+      value = fileURLToPath(value);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function readPathToken(path: string): string {
+  return path ? shellQuoteToken(resolveReadHintPath(path)) : "<path>";
+}
+
+function lineChunkBudget(pathToken: string): number {
+  return Math.max(64, Math.min(READ_LINE_CHUNK_MAX, RESULT_CAP_BYTES - 600 - byteLen(pathToken)));
+}
+
+function lineContinuationHint(
+  lineNo: number,
+  pathToken: string,
+  nextByteOffset: number,
+  chunkBudget: number,
+): string {
+  return `续读该行余文：bash: sed -n '${lineNo}p' ${pathToken} | tail -c +${nextByteOffset + 1} | head -c ${chunkBudget + 4}。`;
+}
+
+function renderReadLineFragment(params: {
+  totalBytes: number;
+  totalLines: number;
+  lineNo: number;
+  pathToken: string;
+  line: string;
+  before?: string[];
+  after?: string[];
+}): string {
+  const before = params.before ?? [];
+  const after = params.after ?? [];
+  let chunkBudget = lineChunkBudget(params.pathToken);
+  let out = "";
+  for (let attempt = 0; attempt < 24; attempt++) {
+    const chunk = sliceBytes(params.line, chunkBudget);
+    const chunkBytes = byteLen(chunk);
+    if (chunkBytes === 0 && params.line.length > 0) break;
+    const hint = lineContinuationHint(params.lineNo, params.pathToken, chunkBytes, chunkBudget);
+    const header =
+      `[lean-tools: read 结果 ${params.totalBytes} 字节 / ${params.totalLines} 行，` +
+      `第 ${params.lineNo} 行超出整页预算，仅返回该行片段，单行截断（行号|原文，edit 时勿带行号前缀）。${hint}]`;
+    const fragment = `${params.lineNo}|${chunk}…`;
+    out = [header, ...before, fragment, ...after].join("\n");
+    if (byteLen(out) <= RESULT_CAP_BYTES) return out;
+    const shrink = byteLen(out) - RESULT_CAP_BYTES + 8;
+    if (chunkBudget <= 4) break;
+    chunkBudget = Math.max(4, chunkBudget - shrink);
+  }
+  return sliceBytes(out, RESULT_CAP_BYTES);
+}
+
+function continueReadLineFromBash(command: string, output: string): string | undefined {
+  const match = READ_LINE_CONTINUATION_COMMAND.exec(command.trim());
+  if (!match) return undefined;
+  const lineNo = Number(match[1]);
+  const pathToken = match[2] ?? "<path>";
+  const startOffset1 = Number(match[3]);
+  const requestBytes = Number(match[4]);
+  const rawBudget = requestBytes - 4;
+  if (!Number.isFinite(lineNo) || !Number.isFinite(startOffset1) || !Number.isFinite(rawBudget) || rawBudget <= 0) {
+    return undefined;
+  }
+  const startOffset = startOffset1 - 1;
+  const stripped = output.endsWith("\n") ? output.slice(0, -1) : output;
+  const strippedBytes = byteLen(stripped);
+  const moreRaw = strippedBytes > rawBudget;
+  let chunkBudget = rawBudget;
+  let result = "";
+  for (let attempt = 0; attempt < 24; attempt++) {
+    const chunk = moreRaw ? sliceBytes(stripped, chunkBudget) : stripped;
+    const chunkBytes = byteLen(chunk);
+    if (moreRaw && chunkBytes === 0) break;
+    const nextOffset = startOffset + chunkBytes;
+    const more = moreRaw && chunkBytes < strippedBytes;
+    const header = more
+      ? `[lean-tools: read 第 ${lineNo} 行续读，单行截断，仅返回该行片段（字节 ${startOffset + 1}–${nextOffset}）。` +
+        `${lineContinuationHint(lineNo, pathToken, nextOffset, chunkBudget)}]`
+      : `[lean-tools: read 第 ${lineNo} 行余文已返回完（字节 ${startOffset + 1}–${nextOffset}）。]`;
+    result = `${header}\n${lineNo}|${chunk}${more ? "…" : ""}`;
+    if (byteLen(result) <= RESULT_CAP_BYTES) return result;
+    const shrink = byteLen(result) - RESULT_CAP_BYTES + 8;
+    if (chunkBudget <= 4) break;
+    chunkBudget = Math.max(4, chunkBudget - shrink);
+  }
+  return sliceBytes(result, RESULT_CAP_BYTES);
+}
 
 function sliceBytes(s: string, maxBytes: number): string {
   const bytes = Buffer.from(s, "utf8");
@@ -614,6 +722,7 @@ function normalizeGrepOutput(text: string, toolName: string): string {
     }
     if (GREP_CONTEXT_ROW.test(line)) {
       sawRow = true;
+      kept.push(line);
       continue;
     }
     if (line.trim().length > 0) unparsed = true;
@@ -667,21 +776,29 @@ export function normalizeCommandOutput(toolName: string, text: string): string {
   return foldAdjacentDuplicates(grepNormalized);
 }
 
-type GrepRow = { path: string; formatted: string };
+type GrepRow = { path: string; formatted: string; context: boolean };
 
 function parseGrepRows(text: string): { rows: GrepRow[]; extras: string[] } | null {
   const lines = text.split("\n").map((raw) => raw.replace(ANSI_SEQUENCE, "").replace(/\r$/, ""));
   const rows: GrepRow[] = [];
   const extras: string[] = [];
   for (const line of lines) {
-    if (line.length === 0) continue;
+    if (line.length === 0 || line.trim() === "--") continue;
     const match = GREP_MATCH_ROW.exec(line);
     if (match) {
-      rows.push({ path: match[1] ?? "", formatted: formatGrepMatch(match[1] ?? "", match[2] ?? "", match[3] ?? "") });
+      rows.push({
+        path: match[1] ?? "",
+        formatted: formatGrepMatch(match[1] ?? "", match[2] ?? "", match[3] ?? ""),
+        context: false,
+      });
       continue;
     }
-    if (GREP_CONTEXT_ROW.test(line)) continue;
-    if (line.trim().startsWith("[") && line.trim().endsWith("]")) extras.push(line);
+    const context = GREP_CONTEXT_ROW.exec(line);
+    if (context) {
+      rows.push({ path: context[1] ?? "", formatted: line, context: true });
+      continue;
+    }
+    extras.push(line);
   }
   if (rows.length > 0) return { rows, extras };
   return null;
@@ -694,6 +811,31 @@ function hasGrepTruncationMarker(text: string): boolean {
     if (/limit reached|lines? truncated/i.test(line)) return true;
   }
   return false;
+}
+
+function splitGrepBlocks(rows: GrepRow[]): GrepRow[][] {
+  const blocks: GrepRow[][] = [];
+  let pending: GrepRow[] = [];
+  let current: GrepRow[] | null = null;
+  for (const row of rows) {
+    if (row.context) {
+      if (current) current.push(row);
+      else pending.push(row);
+      continue;
+    }
+    current = [...pending, row];
+    pending = [];
+    blocks.push(current);
+  }
+  if (pending.length > 0) blocks.push(pending);
+  return blocks;
+}
+
+function grepDiagnostics(extras: string[], budget: number): string {
+  if (extras.length === 0 || budget <= 0) return "";
+  const full = extras.join("\n");
+  if (byteLen(full) <= budget) return full;
+  return sliceBytesTail(full, budget);
 }
 
 function capGrepResult(toolName: string, text: string, truncated: boolean): string | null {
@@ -709,22 +851,59 @@ function capGrepResult(toolName: string, text: string, truncated: boolean): stri
     if (group) group.push(row);
     else groups.set(row.path, [row]);
   }
-  if (groups.size < 2) return null;
   const triggered = truncated || totalBytes > RESULT_CAP_TRIGGER || hasGrepTruncationMarker(text);
   if (!triggered) return null;
+  if (groups.size === 1) {
+    const unchangedOut = [rows.map((row) => row.formatted).join("\n"), ...parsed.extras].join("\n");
+    if (byteLen(unchangedOut) <= RESULT_CAP_BYTES && totalBytes <= RESULT_CAP_TRIGGER) return null;
+    const totalRows = rows.length;
+    const header = `[lean-tools: ${toolName} 结果 ${totalBytes} 字节 / ${totalRows} 行，已截断为连续前缀。]`;
+    const maxMarker = `[…省略 ${totalRows} 行…]`;
+    const maxDiag = Math.max(
+      0,
+      RESULT_CAP_BYTES - byteLen(header) - byteLen(maxMarker) - 200 - 4,
+    );
+    const diagnostics = grepDiagnostics(parsed.extras, maxDiag);
+    const rowBudget = RESULT_CAP_BYTES - byteLen(header) - byteLen(maxMarker) -
+      (diagnostics ? byteLen(diagnostics) + 1 : 0) - 3;
+    let keepCount = 0;
+    let used = 0;
+    for (const row of rows) {
+      const cost = byteLen(row.formatted) + 1;
+      if (used + cost > rowBudget) break;
+      used += cost;
+      keepCount++;
+    }
+    let keptRowsText = rows.slice(0, keepCount).map((row) => row.formatted).join("\n");
+    if (keepCount === 0 && rowBudget > 0) {
+      keptRowsText = sliceBytes(rows[0]?.formatted ?? "", rowBudget);
+      keepCount = 1;
+    }
+    const omittedRows = totalRows - keepCount;
+    const marker = omittedRows > 0 ? `[…省略 ${omittedRows} 行…]` : "";
+    const out = [
+      header,
+      ...(keptRowsText ? [keptRowsText] : []),
+      ...(marker ? [marker] : []),
+      ...(diagnostics ? [diagnostics] : []),
+    ].join("\n");
+    return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
+  }
 
-  const roundRobin: GrepRow[] = [];
+  const blocksByPath = [...groups.values()].map((group) => splitGrepBlocks(group));
+  const roundRobinBlocks: GrepRow[][] = [];
   for (let round = 0; ; round++) {
     let added = false;
-    for (const group of groups.values()) {
-      const row = group[round];
-      if (row) {
-        roundRobin.push(row);
+    for (const blocks of blocksByPath) {
+      const block = blocks[round];
+      if (block) {
+        roundRobinBlocks.push(block);
         added = true;
       }
     }
     if (!added) break;
   }
+  const roundRobin = roundRobinBlocks.flat();
   const trailingNewline = text.endsWith("\n");
   const allRowsText = roundRobin.map((row) => row.formatted).join("\n");
   const extra = parsed.extras;
@@ -735,7 +914,13 @@ function capGrepResult(toolName: string, text: string, truncated: boolean): stri
   const totalRows = rows.length;
   const header = `[lean-tools: ${toolName} 结果 ${totalBytes} 字节 / ${totalRows} 行，多文件截断已按文件轮流保留。]`;
   const maxMarker = `[…省略 ${groups.size} 个文件，省略 ${totalRows} 行…]`;
-  const rowBudget = RESULT_CAP_BYTES - byteLen(header) - byteLen(maxMarker) - 3;
+  const maxDiag = Math.max(
+    0,
+    RESULT_CAP_BYTES - byteLen(header) - byteLen(maxMarker) - 200 - 4,
+  );
+  const diagnostics = grepDiagnostics(parsed.extras, maxDiag);
+  const rowBudget = RESULT_CAP_BYTES - byteLen(header) - byteLen(maxMarker) -
+    (diagnostics ? byteLen(diagnostics) + 1 : 0) - 4;
   let keepCount = 0;
   let used = 0;
   for (const row of roundRobin) {
@@ -760,7 +945,12 @@ function capGrepResult(toolName: string, text: string, truncated: boolean): stri
   }
   const omittedRows = totalRows - keepCount;
   const marker = omittedRows > 0 ? `[…省略 ${omittedFiles} 个文件，省略 ${omittedRows} 行…]` : "";
-  const out = [header, ...(keptRowsText ? [keptRowsText] : []), ...(marker ? [marker] : [])].join("\n");
+  const out = [
+    header,
+    ...(keptRowsText ? [keptRowsText] : []),
+    ...(marker ? [marker] : []),
+    ...(diagnostics ? [diagnostics] : []),
+  ].join("\n");
   return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
 }
 
@@ -769,6 +959,12 @@ function stripPiReadPaginationNote(text: string): string {
     /\n\n\[(?:(?:Showing lines \d+-\d+ of \d+(?: \([^)]*\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.)\]$/,
     "",
   );
+}
+
+function parseNativeReadLimitNotice(text: string): { lineNo: number; size: string; limit: string } | null {
+  const match = /^\[Line (\d+) is ([^,]+), exceeds ([^ ]+) limit\. Use bash: sed -n '\d+p' .+ \| head -c \d+\]$/.exec(text.trim());
+  if (!match) return null;
+  return { lineNo: Number(match[1]), size: match[2] ?? "", limit: match[3] ?? "" };
 }
 
 function capPaginatedReadResult(
@@ -780,6 +976,7 @@ function capPaginatedReadResult(
 ): string {
   const normalized = text.replace(/\n$/, "");
   const lines = stripPiReadPaginationNote(normalized).split("\n");
+  const pathToken = readPathToken(path);
   const readArg = path
     ? (/[\s\"'`]/.test(path) ? JSON.stringify(path) : path)
     : "";
@@ -789,9 +986,6 @@ function capPaginatedReadResult(
   const prefixHeader = (nextLine: number): string =>
     `[lean-tools: read 结果 ${totalBytes} 字节 / ${lines.length} 行，` +
     `从第 ${startLine} 行起返回连续前缀（行号|原文，edit 时勿带行号前缀）。${continuation(nextLine)}]`;
-  const fragmentHeader = (lineNo: number): string =>
-    `[lean-tools: read 结果 ${totalBytes} 字节 / ${lines.length} 行，` +
-    `第 ${lineNo} 行超出整页预算，仅返回该行片段（行号|原文，edit 时勿带行号前缀）。${continuation(lineNo + 1)}]`;
   const lineCost = (index: number): number =>
     byteLen(`${startLine + index}|${lines[index] ?? ""}`) + 1;
   const maxHeaderBytes = byteLen(prefixHeader(startLine + lines.length));
@@ -816,27 +1010,28 @@ function capPaginatedReadResult(
     const fullHeader = prefixHeader(startLine + 1);
     const oneLine = `${fullHeader}\n${startLine}|${line}`;
     if (byteLen(oneLine) <= RESULT_CAP_BYTES) return oneLine;
-    const header = fragmentHeader(startLine);
-    const prefix = `${startLine}|`;
-    const marker = "…";
-    const rawBudget = RESULT_CAP_BYTES - byteLen(header) - 1 - byteLen(prefix) - byteLen(marker);
-    if (rawBudget <= 0) {
-      const out = `${header}\n${prefix}${marker}`;
-      return byteLen(out) <= RESULT_CAP_BYTES ? out : sliceBytes(out, RESULT_CAP_BYTES);
-    }
-    return `${header}\n${prefix}${sliceBytes(line, rawBudget)}${marker}`;
+    return renderReadLineFragment({
+      totalBytes,
+      totalLines: lines.length,
+      lineNo: startLine,
+      pathToken,
+      line,
+    });
   }
   const nextIndex = completeCount;
   if (lineCost(nextIndex) > bodyBudget) {
     const lineNo = startLine + nextIndex;
-    const header = fragmentHeader(lineNo);
-    const prefix = `${lineNo}|`;
-    const marker = "…";
-    const rawBudget = RESULT_CAP_BYTES - byteLen(header) - completeBytes - 1 - byteLen(prefix) - byteLen(marker);
-    if (rawBudget > 0) {
-      const complete = lines.slice(0, completeCount).map((line, i) => `${startLine + i}|${line}`);
-      const fragment = `${prefix}${sliceBytes(lines[nextIndex] ?? "", rawBudget)}${marker}`;
-      return [header, ...complete, fragment].join("\n");
+    const complete = lines.slice(0, completeCount).map((line, i) => `${startLine + i}|${line}`);
+    const room = RESULT_CAP_BYTES - 360 - byteLen(pathToken) - 120 - completeBytes;
+    if (room > 16) {
+      return renderReadLineFragment({
+        totalBytes,
+        totalLines: lines.length,
+        lineNo,
+        pathToken,
+        line: lines[nextIndex] ?? "",
+        before: complete,
+      });
     }
   }
   const nextLine = startLine + completeCount;
@@ -857,6 +1052,19 @@ export function capWideResult(
   }
   if (toolName !== "read") return null;
   const totalBytes = byteLen(text);
+  if (!isError) {
+    const nativeNotice = parseNativeReadLimitNotice(text);
+    if (nativeNotice) {
+      const pathToken = readPathToken(typeof readOptions?.path === "string" ? readOptions.path : "");
+      const rawBudget = lineChunkBudget(pathToken);
+      const hint = lineContinuationHint(nativeNotice.lineNo, pathToken, 0, rawBudget);
+      const header =
+        `[lean-tools: read 结果 ${totalBytes} 字节 / 1 行，` +
+        `第 ${nativeNotice.lineNo} 行超过 Pi 原生上限（${nativeNotice.size} > ${nativeNotice.limit}），` +
+        `已单行截断且未返回内容。${hint}]`;
+      return byteLen(header) <= RESULT_CAP_BYTES ? header : sliceBytes(header, RESULT_CAP_BYTES);
+    }
+  }
   if (totalBytes <= RESULT_CAP_TRIGGER) return null;
   if (readOptions?.paginated && !isError) {
     const pageLimit = typeof readOptions.pageLimit === "number" && readOptions.pageLimit > 0
@@ -870,8 +1078,18 @@ export function capWideResult(
       pageLimit,
     );
   }
-  const body = text.replace(/\n$/, "");
+  const body = stripPiReadPaginationNote(text.replace(/\n$/, ""));
   const lines = body.split("\n");
+  const pathToken = readPathToken(typeof readOptions?.path === "string" ? readOptions.path : "");
+  if (!isError && lines.length === 1) {
+    return renderReadLineFragment({
+      totalBytes,
+      totalLines: lines.length,
+      lineNo: startLine,
+      pathToken,
+      line: lines[0] ?? "",
+    });
+  }
   const numbered = lines.map((line, i) => `${startLine + i}|${line}`);
   const numberedBytes: Array<number | undefined> = new Array(numbered.length);
   const lineBytes = (index: number): number => {
@@ -925,6 +1143,40 @@ export function capWideResult(
   const headBytes = head.map((_, i) => lineBytes(i));
   const tail = tailCount > 0 ? numbered.slice(numbered.length - tailCount) : [];
   const tailBytes = tail.map((_, i) => lineBytes(numbered.length - tailCount + i));
+  const headSliced = head.length === 1 && (headBytes[0] ?? 0) > headBudget;
+  const tailSliced = tail.length === 1 && (tailBytes[0] ?? 0) > tailBudget;
+  if (!isError && (headSliced || tailSliced)) {
+    if (headSliced) {
+      const tailNumbered = tailSliced ? [] : tail;
+      const omitted = lines.length - 1 - tailNumbered.length;
+      const headEnd = startLine;
+      const tailStart = startLine + lines.length - tailNumbered.length;
+      const marker = omitted > 0
+        ? `[…省略 ${omitted} 行（${headEnd + 1}–${tailStart - 1}）…]`
+        : "";
+      return renderReadLineFragment({
+        totalBytes,
+        totalLines: lines.length,
+        lineNo: startLine,
+        pathToken,
+        line: lines[0] ?? "",
+        after: [...(marker ? [marker] : []), ...tailNumbered],
+      });
+    }
+    const lineNo = startLine + lines.length - 1;
+    const omitted = lines.length - head.length - 1;
+    const marker = omitted > 0
+      ? `[…省略 ${omitted} 行（${startLine + head.length}–${lineNo - 1}）…]`
+      : "";
+    return renderReadLineFragment({
+      totalBytes,
+      totalLines: lines.length,
+      lineNo,
+      pathToken,
+      line: lines[lines.length - 1] ?? "",
+      before: [...head, ...(marker ? [marker] : [])],
+    });
+  }
   if (head.length === 1 && (headBytes[0] ?? 0) > headBudget) {
     head[0] = sliceBytes(head[0] ?? "", headBudget) + "…";
     headBytes[0] = byteLen(head[0] ?? "");
@@ -1046,10 +1298,19 @@ export default function leanTools(pi: ExtensionAPI) {
     if (!Array.isArray(event.content) || event.content.length !== 1) return;
     const block = event.content[0] as { type?: string; text?: string };
     if (block?.type !== "text" || typeof block.text !== "string") return;
+    const input = event.input as {
+      path?: unknown;
+      offset?: unknown;
+      limit?: unknown;
+      command?: unknown;
+    } | undefined;
+    if (event.toolName === "bash" && event.isError !== true && typeof input?.command === "string") {
+      const continued = continueReadLineFromBash(input.command, block.text);
+      if (continued !== undefined) return { content: [{ type: "text", text: continued }] };
+    }
     const text = normalize
       ? normalizeCommandOutput(event.toolName, block.text)
       : block.text;
-    const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown } | undefined;
     const offset = input?.offset;
     const startLine = event.toolName === "read" && typeof offset === "number" && offset > 0
       ? Math.floor(offset)

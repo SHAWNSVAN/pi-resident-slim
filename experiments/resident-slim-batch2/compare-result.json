@@ -1,0 +1,141 @@
+{
+  "previewRead": {
+    "baseline": {
+      "bytes": 2304,
+      "explicitLineFragment": false,
+      "hint": "续读中间部分：read offset=2",
+      "remainderRecovered": false,
+      "nextReadError": "Offset 2 is beyond end of file (1 lines total)"
+    },
+    "candidate": {
+      "bytes": 3284,
+      "explicitLineFragment": true,
+      "hint": "sed -n '1p' .tmp/batch2-e2e/fixtures/preview-huge.txt | tail -c +2999 | head -c 3004",
+      "follow": {
+        "exact": true,
+        "pages": 4,
+        "maxBytes": 3284,
+        "lastHeader": "[lean-tools: read 第 1 行余文已返回完（字节 8999–10834）。]"
+      }
+    }
+  },
+  "nativeHugeRead": {
+    "nativeBytes": 120,
+    "nativeIsLimitNotice": true,
+    "baseline": {
+      "bytes": 120,
+      "preservedNativeNotice": true,
+      "continuationAllowedByGuard": false
+    },
+    "candidate": {
+      "bytes": 248,
+      "explicitLineFragment": true,
+      "hintCommand": "sed -n '1p' .tmp/batch2-e2e/fixtures/native-huge.txt | tail -c +1 | head -c 3004",
+      "continuationAllowedByGuard": true,
+      "follow": {
+        "exact": true,
+        "pages": 22,
+        "maxBytes": 3222,
+        "lastHeader": "[lean-tools: read 第 1 行余文已返回完（字节 59999–60033）。]"
+      }
+    }
+  },
+  "pathResolution": {
+    "shortPreview": {
+      "nativeLimitNotice": false,
+      "nativeBytes": 6032,
+      "candidateBytes": 3376,
+      "explicitLineFragment": true,
+      "urlResolvedInHint": true,
+      "hint": "sed -n '1p' '/Users/svan/orca/workspaces/pi-resident-slim/bug-patrol-batch2-resident/.tmp/batch2-e2e/fixtures/shortPreview file with spaces.txt' | tail -c +3001 | head -c 3004",
+      "follow": {
+        "exact": true,
+        "pages": 3,
+        "maxBytes": 3376,
+        "lastHeader": "[lean-tools: read 第 1 行余文已返回完（字节 6001–6032）。]"
+      }
+    },
+    "nativeLimit": {
+      "nativeLimitNotice": true,
+      "nativeBytes": 222,
+      "candidateBytes": 339,
+      "explicitLineFragment": true,
+      "urlResolvedInHint": true,
+      "hint": "sed -n '1p' '/Users/svan/orca/workspaces/pi-resident-slim/bug-patrol-batch2-resident/.tmp/batch2-e2e/fixtures/nativeLimit file with spaces.txt' | tail -c +1 | head -c 3004",
+      "follow": {
+        "exact": true,
+        "pages": 22,
+        "maxBytes": 3313,
+        "lastHeader": "[lean-tools: read 第 1 行余文已返回完（字节 60000–60030）。]"
+      }
+    }
+  },
+  "crossLinePagination": {
+    "baseline": {
+      "pages": 3,
+      "exact": true
+    },
+    "candidate": {
+      "pages": 3,
+      "exact": true
+    }
+  },
+  "grepBudget": {
+    "singleFile": {
+      "nativeBytes": 28583,
+      "baseline": {
+        "bytes": 28583,
+        "capped": false
+      },
+      "candidate": {
+        "bytes": 3749,
+        "capped": true,
+        "rowsPreserved": true
+      }
+    },
+    "diagnostics": {
+      "baseline": {
+        "bytes": 26572,
+        "keptFailure": true,
+        "keptLimitNotice": true
+      },
+      "candidate": {
+        "bytes": 3739,
+        "keptFailure": true,
+        "keptLimitNotice": true
+      }
+    }
+  },
+  "grepContext": {
+    "grepToolLarge": {
+      "nativeBytes": 17803,
+      "baseline": {
+        "bytes": 3761,
+        "contextRows": 0,
+        "capped": true
+      },
+      "candidate": {
+        "bytes": 3796,
+        "contextRows": 68,
+        "capped": true
+      }
+    },
+    "bashFlags": {
+      "-A 1": {
+        "rawContextRows": 1,
+        "baselineContextRows": 0,
+        "candidateContextRows": 1
+      },
+      "-B 1": {
+        "rawContextRows": 1,
+        "baselineContextRows": 0,
+        "candidateContextRows": 1
+      },
+      "-C 1": {
+        "rawContextRows": 2,
+        "baselineContextRows": 0,
+        "candidateContextRows": 2
+      }
+    }
+  }
+}

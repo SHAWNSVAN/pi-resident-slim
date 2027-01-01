@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
@@ -156,7 +157,7 @@ test('grep rows emit canonical path:line: text format', () => {
   const input = 'src/a.ts:12:const x = 1\nsrc/a.ts-13-context row\nsrc/b.ts:7:return y\n';
   assert.equal(
     normalizeCommandOutput('grep', input),
-    'src/a.ts:12: const x = 1\nsrc/b.ts:7: return y\n',
+    'src/a.ts:12: const x = 1\nsrc/a.ts-13-context row\nsrc/b.ts:7: return y\n',
   );
   assert.equal(
     normalizeCommandOutput('bash', 'src/a.ts:12:const x = 1\nsrc/b.ts:3:y'),
@@ -173,7 +174,7 @@ test('ctx_execute normalizes ANSI, progress, duplicates, and grep context', () =
   const grepInput = '\x1b[32msrc/a.ts:12:const x = 1\x1b[0m\nsrc/a.ts-13-context row\nsrc/b.ts:7:return y\n';
   assert.equal(
     normalizeCommandOutput('ctx_execute', grepInput),
-    'src/a.ts:12: const x = 1\nsrc/b.ts:7: return y\n',
+    'src/a.ts:12: const x = 1\nsrc/a.ts-13-context row\nsrc/b.ts:7: return y\n',
   );
   // Mixed arbitrary output keeps grep-looking rows untouched (same guard as bash).
   const mixed = 'Error: boom\nsrc/a.ts:12:const x = 1\nsrc/a.ts-13-context row';
@@ -203,6 +204,51 @@ const parseHint = (text) => {
   const match = /续读：read\s+(\S+)\s+offset=(\d+)\s+limit=(\d+)。/.exec(text);
   assert.ok(match, `missing continuation hint in: ${text.split('\n')[0]}`);
   return { path: match[1], offset: Number(match[2]), limit: Number(match[3]) };
+};
+
+const followBashContinuation = (handler, command, sourceLine) => {
+  const match = /^sed -n '(\d+)p' (.+) \| tail -c \+(\d+) \| head -c (\d+)$/.exec(command);
+  assert.ok(match, `bad bash continuation: ${command}`);
+  const start = Number(match[3]) - 1;
+  const request = Number(match[4]);
+  const raw = Buffer.from(sourceLine, 'utf8').subarray(start, start + request).toString('utf8') + '\n';
+  return handler({
+    toolName: 'bash',
+    input: { command },
+    content: [{ type: 'text', text: raw }],
+    isError: false,
+  });
+};
+
+const followActualBashContinuation = (handler, command) => {
+  const raw = execFileSync('bash', ['-c', command], { encoding: 'utf8' });
+  return handler({
+    toolName: 'bash',
+    input: { command },
+    content: [{ type: 'text', text: raw }],
+    isError: false,
+  });
+};
+
+const collectContinuedLine = (handler, initialText, expectedLine, lineNo = 1) => {
+  const chunks = [];
+  let text = initialText;
+  for (let guard = 0; guard < 60; guard++) {
+    assert.ok(bytes(text) <= 3800, `continued page ${bytes(text)} bytes`);
+    assert.doesNotMatch(text, /\uFFFD/);
+    const row = text.split('\n').find((line) => line.startsWith(`${lineNo}|`));
+    if (row) {
+      const body = row.slice(String(lineNo).length + 1);
+      chunks.push(body.endsWith('…') ? body.slice(0, -1) : body);
+    }
+    const command = /续读该行余文：bash: ([^。]+)。/.exec(text)?.[1];
+    if (!command) break;
+    const next = followActualBashContinuation(handler, command);
+    assert.ok(next);
+    text = next.content[0].text;
+  }
+  assert.equal(chunks.join(''), expectedLine);
+  return chunks.length;
 };
 
 test('paginated read caps to contiguous prefix and follows hints across UTF-8 dense pages', () => {
@@ -296,7 +342,7 @@ test('paginated read accepts limit-only and offset-only inputs', () => {
   assert.equal(offsetHint.limit, 80);
 });
 
-test('paginated read fragments an over-budget single line and advances past it', () => {
+test('paginated read fragments an over-budget single line and continues its remainder', () => {
   const huge = `第1行超长内容：${'中'.repeat(2400)} END-OF-HUGE-LINE`;
   const tail = Array.from({ length: 10 }, (_, i) =>
     `普通行 ${i + 2} ${'y'.repeat(40)}`,
@@ -313,23 +359,168 @@ test('paginated read fragments an over-budget single line and advances past it',
     input: { path, offset: 1, limit: 80 },
   });
   assert.ok(result);
-  const text = result.content[0].text;
+  let text = result.content[0].text;
   assert.ok(bytes(text) <= 3800, `fragment page ${bytes(text)} bytes`);
   assert.match(text, /第 1 行超出整页预算，仅返回该行片段/);
+  assert.match(text, /单行截断/);
   assert.match(text, /^1\|/m);
   assert.match(text, /…$/m);
   assert.doesNotMatch(text, /END-OF-HUGE-LINE/);
-  const next = parseHint(text);
-  assert.equal(next.path, path);
-  assert.equal(next.offset, 2);
-  assert.equal(next.limit, 80);
-  const nextRaw = nativeRead(source, next.offset, next.limit);
+  const chunks = [];
+  for (let guard = 0; guard < 20; guard++) {
+    assert.match(text, /^1\|/m);
+    assert.ok(bytes(text) <= 3800, `fragment page ${bytes(text)} bytes`);
+    assert.doesNotMatch(text, /\uFFFD/);
+    const row = text.split('\n').find((line) => line.startsWith('1|'));
+    assert.ok(row);
+    const body = row.slice(2);
+    chunks.push(body.endsWith('…') ? body.slice(0, -1) : body);
+    const command = /续读该行余文：bash: ([^。]+)。/.exec(text)?.[1];
+    if (!command) break;
+    const next = followBashContinuation(handler, command, huge);
+    assert.ok(next);
+    text = next.content[0].text;
+  }
+  assert.equal(chunks.join(''), huge);
+  const nextRaw = nativeRead(source, 2, 80);
   const second = handler({
     toolName: 'read',
     content: [{ type: 'text', text: nextRaw }],
-    input: { path, offset: next.offset, limit: next.limit },
+    input: { path, offset: 2, limit: 80 },
   });
   assert.equal(second?.content?.[0]?.text ?? nextRaw, tail.join('\n'));
+});
+
+test('ordinary read preview marks single-line truncation and follows remainder across UTF-8 chunks', () => {
+  const huge = `开头：${'长'.repeat(1800)}${'文'.repeat(900)} END-PREVIEW-LINE`;
+  const tail = ['after-1', 'after-2'];
+  const source = [huge, ...tail];
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
+  const path = 'fixtures/preview-huge.txt';
+  const result = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: source.join('\n') }],
+    input: { path },
+  });
+  assert.ok(result);
+  let text = result.content[0].text;
+  assert.ok(bytes(text) <= 3800, `preview ${bytes(text)} bytes`);
+  assert.match(text, /第 1 行超出整页预算，仅返回该行片段/);
+  assert.match(text, /单行截断/);
+  assert.match(text, /续读该行余文：bash: sed -n '1p'/);
+  assert.doesNotMatch(text, /END-PREVIEW-LINE/);
+  assert.match(text, /^2\|after-1$/m);
+  assert.match(text, /^3\|after-2$/m);
+  const chunks = [];
+  for (let guard = 0; guard < 20; guard++) {
+    assert.ok(bytes(text) <= 3800, `page ${bytes(text)} bytes`);
+    assert.doesNotMatch(text, /\uFFFD/);
+    const row = text.split('\n').find((line) => line.startsWith('1|'));
+    assert.ok(row);
+    const body = row.slice(2);
+    chunks.push(body.endsWith('…') ? body.slice(0, -1) : body);
+    const command = /续读该行余文：bash: ([^。]+)。/.exec(text)?.[1];
+    if (!command) break;
+    const next = followBashContinuation(handler, command, huge);
+    assert.ok(next);
+    text = next.content[0].text;
+  }
+  assert.equal(chunks.join(''), huge);
+});
+
+test('read continuation resolves file URLs and tilde paths with spaces', () => {
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
+  const dir = mkdtempSync(join(tmpdir(), 'pi-resident-path-'));
+  const homeDir = mkdtempSync(join(homedir(), '.pi-resident-tilde-'));
+  try {
+    const huge = `开头：${'中'.repeat(1400)} END-SPACE-FILE`;
+    const file = join(dir, 'huge file name.txt');
+    writeFileSync(file, huge);
+    const url = pathToFileURL(file).href;
+    const preview = handler({
+      toolName: 'read',
+      content: [{ type: 'text', text: huge }],
+      input: { path: url },
+    });
+    assert.ok(preview);
+    const previewText = preview.content[0].text;
+    assert.match(previewText, /续读该行余文：bash: sed -n '1p'/);
+    assert.doesNotMatch(previewText, /file:\/\//);
+    assert.match(previewText, /'[^']*huge file name\.txt'/);
+    assert.ok(collectContinuedLine(handler, previewText, huge) > 1);
+
+    const nativeLine = `原生：${'密'.repeat(20000)} END-NATIVE-SPACE`;
+    const nativeFile = join(dir, 'native huge file.txt');
+    writeFileSync(nativeFile, nativeLine);
+    const nativeUrl = pathToFileURL(nativeFile).href;
+    const notice = `[Line 1 is 60.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' ${nativeUrl} | head -c 51200]`;
+    const nativeFirst = handler({
+      toolName: 'read',
+      content: [{ type: 'text', text: notice }],
+      input: { path: nativeUrl },
+    });
+    assert.ok(nativeFirst);
+    const nativeText = nativeFirst.content[0].text;
+    assert.match(nativeText, /续读该行余文：bash: sed -n '1p'/);
+    assert.doesNotMatch(nativeText, /file:\/\//);
+    assert.match(nativeText, /'[^']*native huge file\.txt'/);
+    assert.ok(collectContinuedLine(handler, nativeText, nativeLine) > 1);
+
+    const tildeLine = `波浪号：${'文'.repeat(1400)} END-TILDE`;
+    const tildeFile = join(homeDir, 'tilde huge file.txt');
+    writeFileSync(tildeFile, tildeLine);
+    const tildePath = tildeFile.replace(homedir(), '~');
+    const tildePreview = handler({
+      toolName: 'read',
+      content: [{ type: 'text', text: tildeLine }],
+      input: { path: tildePath },
+    });
+    assert.ok(tildePreview);
+    const tildeText = tildePreview.content[0].text;
+    assert.doesNotMatch(tildeText, /~\//);
+    assert.match(tildeText, /'[^']*tilde huge file\.txt'/);
+    assert.ok(collectContinuedLine(handler, tildeText, tildeLine) > 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('native read limit notice turns into a budgeted single-line continuation', () => {
+  const huge = `第1行原生超限：${'密'.repeat(20000)} END-NATIVE-LINE`;
+  assert.ok(bytes(huge) > 50 * 1024);
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
+  const path = 'fixtures/native-huge.txt';
+  const notice = `[Line 1 is 60.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' ${path} | head -c 51200]`;
+  const first = handler({
+    toolName: 'read',
+    content: [{ type: 'text', text: notice }],
+    input: { path },
+  });
+  assert.ok(first);
+  let text = first.content[0].text;
+  assert.ok(bytes(text) <= 3800, `native notice ${bytes(text)} bytes`);
+  assert.match(text, /单行截断/);
+  assert.match(text, /bash: sed -n '1p'/);
+  const chunks = [];
+  for (let guard = 0; guard < 30; guard++) {
+    assert.ok(bytes(text) <= 3800, `native chunk ${bytes(text)} bytes`);
+    assert.doesNotMatch(text, /\uFFFD/);
+    const row = text.split('\n').find((line) => line.startsWith('1|'));
+    if (row) {
+      const body = row.slice(2);
+      chunks.push(body.endsWith('…') ? body.slice(0, -1) : body);
+    }
+    const command = /续读该行余文：bash: ([^。]+)。/.exec(text)?.[1];
+    if (!command) break;
+    const next = followBashContinuation(handler, command, huge);
+    assert.ok(next);
+    text = next.content[0].text;
+  }
+  assert.equal(chunks.join(''), huge);
 });
 
 test('tool_result seam normalizes bash/grep/ctx_execute and leaves read unchanged', () => {
@@ -405,10 +596,19 @@ test('wide multi-file grep rotates matches across files before dropping', () => 
   assert.match(out, new RegExp(`省略 ${160 - rows.length} 行`));
 });
 
-test('wide single-file grep results do not rotate or cap', () => {
-  const single = Array.from({ length: 200 }, (_, row) => `src/a.ts:${row + 1}: ${'x'.repeat(60)}`).join('\n');
+test('wide single-file grep results share the same budget and keep diagnostics', () => {
+  const single = Array.from({ length: 200 }, (_, row) => `src/a.ts:${row + 1}: ${'x'.repeat(60)}`).join('\n') +
+    '\nrg: src/secret.ts: Permission denied\n[200 matches limit reached. Use limit=400 for more]';
   assert.ok(bytes(single) > 4096);
-  assert.equal(capWideResult('grep', single), null);
+  const out = capWideResult('grep', single);
+  assert.ok(out !== null);
+  assert.ok(bytes(out) <= 3800, `capped to ${bytes(out)} bytes`);
+  assert.match(out, /^\[lean-tools: grep 结果 /);
+  assert.match(out, /^src\/a\.ts:1: /m);
+  assert.match(out, /省略 \d+ 行/);
+  assert.match(out, /rg: src\/secret\.ts: Permission denied/);
+  assert.match(out, /\[200 matches limit reached\. Use limit=400 for more\]/);
+  assert.equal(capWideResult('grep', 'src/a.ts:1: small'), null);
 });
 
 test('untruncated multi-file grep results pass through', () => {
@@ -465,6 +665,50 @@ test('grep rotation stays under budget for CJK and handles empty/unparsed input'
   assert.equal(capWideResult('grep', ''), null);
   assert.equal(capWideResult('grep', 'No matches found'), null);
   assert.equal(capWideResult('grep', 'arbitrary\nwithout\npath rows'), null);
+});
+
+test('explicit -A/-B/-C context rows survive normalization and count toward grep budget', () => {
+  let handler;
+  leanTools({ on: (name, fn) => { if (name === 'tool_result') handler = fn; }, registerTool: () => {} });
+  for (const flag of ['-A 1', '-B 1', '-C 1']) {
+    const input = `src/a.ts:10:needle one\nsrc/a.ts-11- after row\nsrc/b.ts:4:needle two\nsrc/b.ts-3- before row`;
+    const result = handler({
+      toolName: 'bash',
+      input: { command: `grep ${flag} needle src/a.ts src/b.ts` },
+      content: [{ type: 'text', text: input }],
+    });
+    assert.ok(result, flag);
+    assert.match(result.content[0].text, /^src\/a\.ts:10: needle one$/m, flag);
+    assert.match(result.content[0].text, /^src\/a\.ts-11- after row$/m, flag);
+    assert.match(result.content[0].text, /^src\/b\.ts-3- before row$/m, flag);
+  }
+  const largeSingle = Array.from({ length: 120 }, (_, i) =>
+    `src/a.ts:${i * 3 + 2}: match ${i} ${'x'.repeat(40)}\n` +
+    `src/a.ts-${i * 3 + 1}- before ${i}\n` +
+    `src/a.ts-${i * 3 + 3}- after ${i}`,
+  ).join('\n');
+  assert.ok(bytes(largeSingle) > 4096);
+  const singleOut = capWideResult('grep', largeSingle);
+  assert.ok(singleOut !== null);
+  assert.ok(bytes(singleOut) <= 3800, `single context grep ${bytes(singleOut)} bytes`);
+  assert.match(singleOut, /^src\/a\.ts-1- before 0$/m);
+  assert.match(singleOut, /^src\/a\.ts:2: match 0 /m);
+  assert.match(singleOut, /^src\/a\.ts-3- after 0$/m);
+  assert.match(singleOut, /省略 \d+ 行/);
+  const largeMulti = Array.from({ length: 3 }, (_, file) =>
+    Array.from({ length: 40 }, (_, i) =>
+      `src/f${file}.ts:${i * 3 + 2}: match f${file}-${i}\n` +
+      `src/f${file}.ts-${i * 3 + 1}- before f${file}-${i}\n` +
+      `src/f${file}.ts-${i * 3 + 3}- after f${file}-${i}`,
+    ).join('\n'),
+  ).join('\n');
+  const multiOut = capWideResult('grep', largeMulti);
+  assert.ok(multiOut !== null);
+  assert.ok(bytes(multiOut) <= 3800, `multi context grep ${bytes(multiOut)} bytes`);
+  assert.match(multiOut, /^src\/f0\.ts-1- before f0-0$/m);
+  assert.match(multiOut, /^src\/f0\.ts:2: match f0-0$/m);
+  assert.match(multiOut, /^src\/f0\.ts-3- after f0-0$/m);
+  assert.match(multiOut, /^src\/f2\.ts-1- before f2-0$/m);
 });
 
 test('load_tools defers optional tools until the model loads them', async () => {
